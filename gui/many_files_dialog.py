@@ -18,6 +18,7 @@ from typing import Callable, Optional
 import customtkinter as ctk
 
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 
 
 class ManyFilesDialog(ctk.CTkToplevel):
@@ -112,17 +113,20 @@ class ManyFilesDialog(ctk.CTkToplevel):
             self._status.pack(fill="x", padx=12, pady=(0, 10))
 
         self.protocol("WM_DELETE_WINDOW", self._on_avbryt)
-        self.update_idletasks()
-        need = header.winfo_reqheight() + msg.winfo_reqheight() + btns.winfo_reqheight() + 80
+        # Høyde ut fra innholdet, aldri større enn skjermen (da ruller kroppen;
+        # knappene er festet nederst). Statuslinja er tom til å begynne med —
+        # mål med en typisk melding, så det er plass når den kommer.
         if self._status is not None:
-            need += 230
-        h = max(300, min(need, int(self.winfo_screenheight() * 0.85)))
-        try:
-            x = parent.winfo_x() + (parent.winfo_width() - w) // 2
-            y = parent.winfo_y() + (parent.winfo_height() - h) // 2
-        except Exception:
-            x = y = 100
-        self.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+            self._status.configure(text=(
+                "Windows spør om tillatelse — godkjenn, og lukk administrator-vinduet "
+                "når kommandoen er ferdig. Du kan kopiere kommandoen og kjøre den selv "
+                "som administrator."))
+        w = dialog_fit.width_for(self, w, btns, parent=parent)
+        msg.configure(wraplength=w - 40)
+        dialog_fit.fit_to_content(self, w, scroll=body, parent=parent,
+                                  min_height=260)
+        if self._status is not None:
+            self._status.configure(text="")
 
     # ── 8.3 ──────────────────────────────────────────────────────────────────
 

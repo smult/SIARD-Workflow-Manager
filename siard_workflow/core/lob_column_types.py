@@ -52,6 +52,9 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from siard_workflow.core import xml_stream
+from siard_workflow.core.atomic_write import replace_file
+
 # SQL:2008-navnet vi skriver. DBPTKs SQL2008StandardDatatypeImporter godtar
 # både dette og kortformen "BLOB"; langformen er den DBPTK selv skriver ut.
 BINARY_LOB_TYPE = "BINARY LARGE OBJECT"
@@ -106,20 +109,69 @@ def is_lob_type(type_text: str) -> bool:
     return t in _CHARACTER_LOB_TYPES or t in _BINARY_LOB_TYPES
 
 
+# Uten en av disse finnes ingen filreferanse på linja («fileName» har «file» i seg)
+_REF_LINE_NEEDLES = (b"file", b"href")
+
+
+def _iter_cell_refs(table_xml: Path, chunk_size: int = xml_stream.CHUNK_SIZE):
+    """
+    Gi et treff (_CELL_FILE_RE) for hver filreferanse i en tableX.xml, i den
+    rekkefølgen de står — de samme treffene som når mønsteret brukes på én
+    linje om gangen.
+
+    En tabellfil har typisk én liten celle per linje, og bare et fåtall av
+    linjene har en filreferanse. Fila leses derfor i biter av hele linjer, og
+    et bytesøk finner linjene som kan ha en referanse; resten blir aldri tatt
+    ut som egne linjer (flere GB tok ellers minutter per gjennomlesing).
+    """
+    with open(table_xml, "rb") as fh:
+        for buf in xml_stream.iter_line_blocks(fh, chunk_size):
+            for s, e in xml_stream.lines_with(buf, _REF_LINE_NEEDLES):
+                yield from _CELL_FILE_RE.finditer(buf, s, e)
+
+
+def _rewrite_cell_refs(table_xml: Path, sub, tmp_suffix: str,
+                       chunk_size: int = xml_stream.CHUNK_SIZE) -> None:
+    """
+    Skriv tableX.xml på nytt med `sub` brukt på hvert _CELL_FILE_RE-treff —
+    som `_CELL_FILE_RE.sub(sub, linje)` for hver linje, men bare linjene som
+    kan ha en filreferanse blir behandlet; resten kopieres som de står.
+    """
+    tmp = table_xml.with_name(table_xml.name + tmp_suffix)
+    try:
+        with open(table_xml, "rb") as src, open(tmp, "wb") as dst:
+            for buf in xml_stream.iter_line_blocks(src, chunk_size):
+                view = memoryview(buf)
+                pos = 0
+                for s, e in xml_stream.lines_with(buf, _REF_LINE_NEEDLES):
+                    line = buf[s:e]
+                    new = _CELL_FILE_RE.sub(sub, line)
+                    if new != line:
+                        dst.write(view[pos:s])
+                        dst.write(new)
+                        pos = e
+                dst.write(view[pos:])
+        replace_file(tmp, table_xml)       # nye forsøk om antivirus holder fila
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def scan_table_lob_extensions(table_xml: Path) -> dict[int, set[str]]:
     """
     Returner {kolonneindeks: {filendelser}} for en tableX.xml.
 
-    Linjebasert strømming — tableX.xml kan være flere GB og skal aldri
+    Strømmes i biter — tableX.xml kan være flere GB og skal aldri
     DOM-parses (jf. MemoryError-problemet i inline-LOB-uttrekket).
     """
     per_col: dict[int, set[str]] = {}
-    with open(table_xml, "rb") as fh:
-        for line in fh:
-            for m in _CELL_FILE_RE.finditer(line):
-                ref = m.group("ref").decode("utf-8", errors="replace")
-                ext = ref.rsplit(".", 1)[-1].lower() if "." in ref else ""
-                per_col.setdefault(int(m.group("idx")), set()).add(ext)
+    for m in _iter_cell_refs(table_xml):
+        ref = m.group("ref").decode("utf-8", errors="replace")
+        ext = ref.rsplit(".", 1)[-1].lower() if "." in ref else ""
+        per_col.setdefault(int(m.group("idx")), set()).add(ext)
     return per_col
 
 
@@ -134,7 +186,7 @@ def rewrite_table_refs_to_bin(
     samme filnavn kan finnes i flere kolonners lobFolder, så omdøpingen på disk
     må bindes til den kolonnen referansen faktisk tilhører.
 
-    Strømmer linjevis til en temp-fil som deretter erstatter originalen.
+    Strømmer i biter til en temp-fil som deretter erstatter originalen.
     """
     renames: dict[int, list[tuple[str, str]]] = {}
     changed = 0
@@ -155,11 +207,7 @@ def rewrite_table_refs_to_bin(
         end = m.end("ref") - m.start(0)
         return whole[:start] + new_ref.encode("utf-8") + whole[end:]
 
-    tmp = table_xml.with_name(table_xml.name + ".lobtype.tmp")
-    with open(table_xml, "rb") as src, open(tmp, "wb") as dst:
-        for line in src:
-            dst.write(_CELL_FILE_RE.sub(_sub, line))
-    tmp.replace(table_xml)
+    _rewrite_cell_refs(table_xml, _sub, ".lobtype.tmp")
     return changed, renames
 
 
@@ -387,6 +435,7 @@ def repair_dangling_lob_refs(extract_dir: Path, w=None) -> dict:
 
             # {kolonneindeks: {stamme: [filnavn]}} for kolonner med lobFolder
             col_files: dict[int, dict[str, list[str]]] = {}
+            col_names: dict[int, set[str]] = {}
             col_dirs: dict[int, Path] = {}
             for idx, col in enumerate(cols, start=1):
                 if not is_lob_type(_txt(col, "type")):
@@ -395,27 +444,58 @@ def repair_dangling_lob_refs(extract_dir: Path, w=None) -> dict:
                     extract_dir, db_lob, _txt(col, "lobFolder"), tdir, idx)
                 if not lob_dir.is_dir():
                     continue
+                # os.scandir: filtypen følger med mappeoppslaget. is_file()
+                # på hvert Path-objekt var ett filsystemkall per fil — fem
+                # minutter for en mappe med 1,3 mill. filer.
                 by_stem: dict[str, list[str]] = {}
-                for f in lob_dir.iterdir():
-                    if f.is_file():
-                        by_stem.setdefault(f.name.split(".", 1)[0],
-                                           []).append(f.name)
+                names: set[str] = set()
+                with os.scandir(lob_dir) as it:
+                    for entry in it:
+                        if entry.is_file():
+                            by_stem.setdefault(entry.name.split(".", 1)[0],
+                                               []).append(entry.name)
+                            names.add(entry.name)
                 col_files[idx] = by_stem
+                col_names[idx] = names
                 col_dirs[idx] = lob_dir
             if not col_files:
                 continue
             _note_big_table(w, "Kontrollerer LOB-referanser", txml, sfolder, tfolder)
 
+            # Én gjennomlesing av tabellfila for alle LOB-kolonnene
+            refs_by_col = scan_table_lob_refs_by_column(txml, col_files)
+
             fixes: dict[int, dict[str, str]] = {}
             for idx, by_stem in col_files.items():
                 lob_dir = col_dirs[idx]
+                names = col_names.pop(idx)
+                lob_dir_key = os.path.normcase(str(lob_dir))
                 # Flere rader som peker på SAMME fil tyder på navnekollisjon (to LOB-er
                 # fikk samme filnavn, og den ene overskrev den andre)
                 seen: dict = {}
-                for ext_set_ref in scan_table_lob_refs(txml, idx):
-                    target = ref_file_path(extract_dir, lob_dir, ext_set_ref)
-                    key = os.path.normcase(str(target))
+                for ext_set_ref in refs_by_col.pop(idx, ()):
+                    # Hvilken fil peker referansen på? Et rent filnavn ligger
+                    # i kolonnens egen lob-mappe; alt annet løses som før.
+                    r = ext_set_ref.replace("\\", "/")
+                    target = None
+                    if "/" not in r and ":" not in r and r not in (".", ".."):
+                        name = r
+                    else:
+                        target = ref_file_path(extract_dir, lob_dir, ext_set_ref)
+                        name = (target.name
+                                if os.path.normcase(str(target.parent)) == lob_dir_key
+                                else None)
+                    # Filer i lob-mappa telles på filnavnet (mappa er den samme)
+                    key = (os.path.normcase(name) if name is not None
+                           else os.path.normcase(str(target)))
                     seen[key] = seen.get(key, 0) + 1
+                    # Finnes fila? Mappelista svarer for filene den har; bare
+                    # når navnet ikke står der spørres filsystemet. Ett kall
+                    # per referanse tok ellers flere minutter per tabell.
+                    if name is not None and name in names:
+                        continue
+                    if target is None:
+                        target = ref_file_path(extract_dir, lob_dir, ext_set_ref)
                     if target.exists():
                         continue
                     stem = ext_set_ref.rsplit("/", 1)[-1].split(".", 1)[0]
@@ -462,15 +542,27 @@ def repair_dangling_lob_refs(extract_dir: Path, w=None) -> dict:
     return stats
 
 
+def scan_table_lob_refs_by_column(table_xml: Path, columns) -> dict[int, list[str]]:
+    """
+    {kolonneindeks: [file=-referanser i filrekkefølge]} for kolonnene i
+    `columns` — én gjennomlesing av tableX.xml uansett antall kolonner.
+    """
+    wanted = {str(c).encode("ascii"): int(c) for c in columns}
+    refs: dict[int, list[str]] = {int(c): [] for c in columns}
+    for m in _iter_cell_refs(table_xml):
+        idx = wanted.get(m.group("idx"))
+        if idx is None:
+            # Ledende nuller («c07») er samme kolonne som «c7»
+            idx = int(m.group("idx"))
+            if idx not in refs:
+                continue
+        refs[idx].append(m.group("ref").decode("utf-8", errors="replace"))
+    return refs
+
+
 def scan_table_lob_refs(table_xml: Path, col_index: int) -> list[str]:
     """Returner alle file=-referanser for én kolonne i en tableX.xml."""
-    refs: list[str] = []
-    with open(table_xml, "rb") as fh:
-        for line in fh:
-            for m in _CELL_FILE_RE.finditer(line):
-                if int(m.group("idx")) == col_index:
-                    refs.append(m.group("ref").decode("utf-8", errors="replace"))
-    return refs
+    return scan_table_lob_refs_by_column(table_xml, (col_index,))[col_index]
 
 
 def _apply_ref_fixes(table_xml: Path,
@@ -493,11 +585,7 @@ def _apply_ref_fixes(table_xml: Path,
         end = m.end("ref") - m.start(0)
         return whole[:start] + new_ref.encode("utf-8") + whole[end:]
 
-    tmp = table_xml.with_name(table_xml.name + ".reffix.tmp")
-    with open(table_xml, "rb") as src, open(tmp, "wb") as dst:
-        for line in src:
-            dst.write(_CELL_FILE_RE.sub(_sub, line))
-    tmp.replace(table_xml)
+    _rewrite_cell_refs(table_xml, _sub, ".reffix.tmp")
     return changed
 
 
@@ -570,15 +658,14 @@ def reconcile_lob_column_types(extract_dir: Path, w=None) -> dict:
                 extract_dir, col["db_lob_folder"], col["lob_folder"], tdir, col_index)
             for old_ref, new_ref in ref_pairs:
                 src = ref_file_path(extract_dir, lob_dir, old_ref)
-                if not src.exists():
-                    if w:
-                        w(f"    ADVARSEL: fant ikke {src} — hopper over", "warn")
-                    continue
                 try:
                     src.rename(ref_file_path(extract_dir, lob_dir, new_ref))
                     stats["files_renamed"] += 1
                 except OSError as exc:
-                    if w:
+                    if not src.exists():
+                        if w:
+                            w(f"    ADVARSEL: fant ikke {src} — hopper over", "warn")
+                    elif w:
                         w(f"    FEIL omdøp {old_ref}: {exc}", "feil")
         if n_changed and w:
             w(f"    {sfolder}/{tfolder}: {n_changed} gjenværende "

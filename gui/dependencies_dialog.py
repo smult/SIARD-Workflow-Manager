@@ -18,6 +18,7 @@ import customtkinter as ctk
 
 import dependencies as deps
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 
 _LEVEL_TEXT = {deps.REQUIRED: "påkrevd", deps.STANDARD: "standard", deps.OPTIONAL: "valgfri"}
 
@@ -92,14 +93,11 @@ class DependenciesDialog(ctk.CTkToplevel):
 
         self.protocol("WM_DELETE_WINDOW", self._stopp if mode == "preflight" else self._lukk)
         self.bind("<Escape>", lambda _e: (self._stopp() if mode == "preflight" else self._lukk()))
-        w = 780
-        h = int(min(self.winfo_screenheight() * 0.85, 760 if mode == "overview" else 600))
-        try:
-            x = parent.winfo_x() + (parent.winfo_width() - w) // 2
-            y = parent.winfo_y() + max(20, (parent.winfo_height() - h) // 2)
-            self.geometry(f"{w}x{h}+{x}+{y}")
-        except Exception:
-            self.geometry(f"{w}x{h}")
+        # Fast ønsket størrelse, klemt til skjermen (logiske piksler — se
+        # gui/dialog_fit.py) og bred nok til knapperaden også med stor skrift.
+        w = max(780, dialog_fit.content_width(self, btn_row, pad=44))
+        dialog_fit.clamp(self, w, 760 if mode == "overview" else 600, parent,
+                         min_w=560, min_h=320)
         if autocheck:                    # programmer sjekkes i bakgrunnen (tar noen sekunder)
             self.after(50, self._recheck)
 

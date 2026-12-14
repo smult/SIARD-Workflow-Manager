@@ -44,6 +44,16 @@ def lob_file_stem(n: int, legacy_prefix: str = "rec") -> str:
     return f"{legacy_prefix}{n}"
 
 
+def lob_stem_prefix(legacy_prefix: str = "rec") -> str:
+    """
+    Prefikset nye LOB-filer får: ``record`` når dbptk_lob_names er på, ellers
+    ``legacy_prefix``. Til løkker over mange filer: hent prefikset ÉN gang og
+    bygg stammen selv (``f"{prefix}{n}"``). ``lob_file_stem`` leser config.json
+    for hvert kall — med 5 millioner felt var det 5 millioner fil-åpninger.
+    """
+    return "record" if dbptk_names_enabled() else legacy_prefix
+
+
 def is_dbptk_lob_name(name: str) -> bool:
     """Sann hvis basenavnet allerede tilfredsstiller validatoren."""
     return DBPTK_LOB_NAME_RE.fullmatch(name) is not None

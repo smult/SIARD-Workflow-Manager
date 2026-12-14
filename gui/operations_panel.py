@@ -13,6 +13,7 @@ import customtkinter as ctk
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from gui.styles import COLORS, FONTS, cat_color
+from gui import dialog_fit
 from siard_workflow.operations import (
     SHA256Operation, BlobConvertOperation,
     HexExtractOperation, XmlCleanerOperation, SchemaSelectorOperation,
@@ -1001,41 +1002,99 @@ class ParamDialog(ctk.CTkToplevel):
         self._on_saved   = on_saved   # kalles med (operation_id, params, settings_path)
         self._vars       = {}
         self._validators: list = []
-        self._build()
-        n_params = len(op_def.get("params", []))
-        row_h    = 52
-        header_h = 120
-        footer_h = 70
+        # Bredden følger innholdet: brede felt eller lang beskrivelse gir et
+        # bredere vindu. Høyden regnes ut fra innholdet etter at det er bygget
+        # (se dialog_fit) — beskrivelsen og parameterne ligger i én rullbar
+        # kropp, og knappene er festet nederst, så de er alltid synlige også
+        # med stor skrift (Ctrl +) eller på en liten/skalert skjerm.
         has_wide = any(p.get("type") in ("hw_int", "autocomplete") or p.get("key") == "temp_dir"
                        for p in op_def.get("params", []))
-        width    = 640 if has_wide else 520
-        height   = min(header_h + n_params * row_h + footer_h, 720)
-        height   = max(height, 300)
-        self.geometry(f"{width}x{height}")
-        self.minsize(width, 300)
+        self._width = 640 if (has_wide or len(op_def.get("desc") or "") > 240) else 520
+        self._param_frame = None
+        self._build()
         self.resizable(True, True)
+        self._fit(parent)
+
+    _PANEL_PAD = 64      # rullefelt og marger rundt parameterpanelet
+    _GROW_MAX = 980      # så bredt får vinduet bli før feltene legges under ledeteksten
+
+    def _fit(self, parent) -> None:
+        """
+        Bredde ut fra parameterpanelet og høyde ut fra innholdet, aldri større
+        enn skjermen. Ledetekst og felt står ved siden av hverandre; blir de
+        for brede (stor skrift, liten skjerm), ble feltet før klemt sammen til
+        det forsvant — nå utvides vinduet, og rekker ikke det, legges feltet
+        under ledeteksten.
+        """
+        max_w, _ = dialog_fit.max_size(self, parent)
+        w = dialog_fit.width_for(self, self._width, self._btns, parent=parent)
+        frm = self._param_frame
+        if frm is not None:
+            need = dialog_fit.content_width(self, frm, pad=self._PANEL_PAD)
+            if need > min(max_w, self._GROW_MAX):
+                self._stack_params(frm, w - self._PANEL_PAD - 24)
+                need = dialog_fit.content_width(self, frm, pad=self._PANEL_PAD)
+            w = min(max(w, need), max_w)
+        self._desc_label.configure(wraplength=w - 76)
+        dialog_fit.fit_to_content(self, w, scroll=self._body, parent=parent,
+                                  min_height=220, min_w=420, min_h=220)
+
+    @staticmethod
+    def _stack_params(frm, wrap: int) -> None:
+        """Legger hvert felt under ledeteksten sin (i stedet for ved siden av)."""
+        rows: dict = {}
+        for ch in frm.winfo_children():
+            try:
+                info = ch.grid_info()
+            except Exception:
+                info = None
+            if info:
+                rows.setdefault(int(info["row"]), {})[int(info["column"])] = ch
+        frm.grid_columnconfigure(0, weight=1)
+        frm.grid_columnconfigure(1, weight=0)
+        for n, (_row, cells) in enumerate(sorted(rows.items())):
+            lbl, ctl = cells.get(0), cells.get(1)
+            if lbl is not None:
+                try:
+                    lbl.configure(wraplength=max(200, wrap), justify="left")
+                except Exception:
+                    pass
+                lbl.grid(row=2 * n, column=0, columnspan=2, padx=12,
+                         pady=(8, 2 if ctl is not None else 8), sticky="w")
+            if ctl is not None:
+                ctl.grid(row=2 * n + 1, column=0, columnspan=2, padx=12,
+                         pady=(0, 8), sticky="w")
 
     def _build(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)   # param-seksjonen vokser
+        self.grid_rowconfigure(1, weight=1)   # den rullbare kroppen vokser/krymper
         self.grid_rowconfigure(10, weight=0)  # knapper forblir nederst
         ctk.CTkLabel(self, text=self._op_def["label"],
                      font=ctk.CTkFont(family=FONTS["mono"], size=14, weight="bold"),
                      text_color=COLORS["accent"]).grid(row=0, column=0, padx=20, pady=(18,4), sticky="w")
-        ctk.CTkLabel(self, text=self._op_def["desc"],
-                     font=ctk.CTkFont(family=FONTS["mono"], size=11),
-                     text_color=COLORS["muted"], wraplength=380).grid(row=1, column=0, padx=20, pady=(0,14), sticky="w")
+        body = ctk.CTkScrollableFrame(
+            self, fg_color="transparent", corner_radius=0,
+            scrollbar_button_color=COLORS["border"])
+        body.grid(row=1, column=0, padx=(12, 4), pady=(0, 10), sticky="nsew")
+        body.grid_columnconfigure(0, weight=1)
+        self._body = body
+        self._desc_label = ctk.CTkLabel(
+            body, text=self._op_def["desc"],
+            font=ctk.CTkFont(family=FONTS["mono"], size=11),
+            text_color=COLORS["muted"], justify="left", anchor="w",
+            wraplength=self._width - 76)
+        self._desc_label.grid(row=0, column=0, padx=8, pady=(0, 12), sticky="w")
+        dialog_fit.follow_width(self._desc_label, body, pad=24)
         params = self._op_def.get("params", [])
         if not params:
-            ctk.CTkLabel(self, text="Ingen parametere.",
+            ctk.CTkLabel(body, text="Ingen parametere.",
                          font=ctk.CTkFont(family=FONTS["mono"], size=11),
-                         text_color=COLORS["text_sub"]).grid(row=2, column=0, padx=20, pady=20)
+                         text_color=COLORS["text_sub"]).grid(row=1, column=0, padx=8, pady=16)
         else:
-            frm = ctk.CTkScrollableFrame(
-                self, fg_color=COLORS["panel"], corner_radius=8,
-                scrollbar_button_color=COLORS["border"])
-            frm.grid(row=2, column=0, padx=16, pady=(0, 14), sticky="nsew")
+            frm = ctk.CTkFrame(body, fg_color=COLORS["panel"], corner_radius=8)
+            frm.grid(row=1, column=0, padx=(4, 8), pady=(0, 4), sticky="ew")
             frm.grid_columnconfigure(1, weight=1)
+            self._param_frame = frm
             for i, p in enumerate(params):
                 ctk.CTkLabel(frm, text=p["label"],
                              font=ctk.CTkFont(family=FONTS["mono"], size=11),
@@ -1199,6 +1258,7 @@ class ParamDialog(ctk.CTkToplevel):
                 self._vars[p["key"]] = (var, p["type"])
         btns = ctk.CTkFrame(self, fg_color="transparent")
         btns.grid(row=10, column=0, padx=16, pady=(0,16), sticky="e")
+        self._btns = btns
         ctk.CTkButton(btns, text="Avbryt", width=90,
                       fg_color=COLORS["btn"], hover_color=COLORS["btn_hover"], text_color=COLORS["btn_text"], border_color=COLORS["btn_border"], border_width=1,
                       font=ctk.CTkFont(family=FONTS["mono"], size=11),

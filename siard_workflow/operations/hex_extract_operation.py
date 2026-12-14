@@ -39,8 +39,10 @@ import io
 import os
 import shutil
 import tempfile
+import time
 import zipfile
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from siard_workflow.core.atomic_write import replace_file
@@ -53,7 +55,7 @@ from siard_workflow.core.lob_column_types import (
     is_lob_type as _std_is_lob_type, is_character_lob, set_column_type,
     ref_file_path, resolve_lob_dir,
 )
-from siard_workflow.core.lob_naming import LobNameAllocator, lob_file_stem
+from siard_workflow.core.lob_naming import LobNameAllocator, lob_stem_prefix
 from siard_workflow.core.siard_format import (
     detect_siard_version, siard_version_transform,
     get_target_siard_version, is_siard_xml,
@@ -589,6 +591,63 @@ def _find_clob_tables_fs(extract_dir: Path) -> list[dict]:
 # Antall eksporterte felt per tabell som listes enkeltvis i loggen
 _LOG_FILES = 3      # felt som listes enkeltvis per tabell (eksempler)
 
+# ── Parallell skriving av LOB-filer (pipeline-modus) ─────────────────────────
+#
+# Hver ny LOB-fil er en open/write/close mot disken. Med antivirus som skanner
+# hver fil er det ventetid, ikke CPU: én tråd ga ca. 170 filer/s på et uttrekk
+# med 5 millioner småfelt (8,5 timer, des. 2026). Filene skrives derfor bunkevis
+# i en trådgruppe, og radene i bunken skrives til tabellfila først når filene
+# deres ligger på disk — en fil som ikke lot seg skrive, gir samme resultat som
+# før (cellen beholder hex-verdien og feilen logges).
+_WRITE_THREADS   = 8
+_BATCH_MAX_FILES = 2000                 # filer per bunke
+_BATCH_MAX_ROWS  = 5000                 # rader som holdes igjen mens bunken fylles
+_BATCH_MAX_BYTES = 32 * 1024 * 1024     # dekodet innhold per bunke
+_PROGRESS_LOG_S  = 60                   # sekunder mellom fremdriftslinjer i loggen
+_PROGRESS_GUI_S  = 1.0                  # … og i fremdriftspanelet
+
+
+def _write_lob_chunk(chunk: list) -> list:
+    """Skriv [(indeks, sti, data), …]. Returnerer [(indeks, unntak), …] for feil."""
+    failed = []
+    for idx, path, data in chunk:
+        try:
+            with open(path, "wb") as f:
+                f.write(data)
+        except Exception as exc:                         # noqa: BLE001
+            failed.append((idx, exc))
+    return failed
+
+
+def _write_lob_files(pool: "ThreadPoolExecutor | None", jobs: list) -> dict:
+    """
+    Skriv filene i ``jobs`` ([(sti, data), …]) — parallelt når ``pool`` er gitt.
+    Returnerer {indeks i jobs: unntak} for filene som ikke lot seg skrive.
+    """
+    items = [(i, path, data) for i, (path, data) in enumerate(jobs)]
+    if pool is None or len(items) < 2 * _WRITE_THREADS:
+        return dict(_write_lob_chunk(items))
+    step = max(8, -(-len(items) // (_WRITE_THREADS * 4)))
+    futures = [pool.submit(_write_lob_chunk, items[i:i + step])
+               for i in range(0, len(items), step)]
+    failed: dict = {}
+    for fut in futures:
+        failed.update(fut.result())
+    return failed
+
+
+class _HexStopped(Exception):
+    """Operatøren stoppet kjøringen mellom to tabeller."""
+
+
+def _fmt_span(sec: float) -> str:
+    """«38 s», «12 min», «2 t 05 min» — til fremdriftslinjene."""
+    sec = int(max(0, sec))
+    if sec < 60:
+        return f"{sec} s"
+    h, m = divmod(sec // 60, 60)
+    return f"{h} t {m:02d} min" if h else f"{m} min"
+
 
 def _table_parse_error(xml_path: Path, table_name: str, exc) -> str:
     """Forståelig feiltekst når en tabellfil ikke lar seg lese som XML."""
@@ -614,6 +673,7 @@ def _process_table_fs(
     dry_run:         bool = False,
     min_text_length: int  = 200,
     retypes:         list | None = None,
+    on_progress           = None,
 ) -> int:
     """
     Filesystem-variant av _process_table.
@@ -621,7 +681,9 @@ def _process_table_fs(
     record{N}.txt til lob{N}/ og oppdaterer XML-filen på disk.
     BLOB-kolonner som viser seg å inneholde bare tekst legges til i
     `retypes` (omtypes av kalleren) og behandles som CLOB.
-    Returnerer antall LOB-filer skrevet.
+    LOB-filene skrives bunkevis i en trådgruppe (se _write_lob_files).
+    ``on_progress(andel 0–1, tekst, anslag)`` kalles ca. hvert sekund —
+    til fremdriftspanelet. Returnerer antall LOB-filer skrevet.
     """
     schema_folder = table_info["schema_folder"]
     folder        = table_info["folder"]
@@ -667,16 +729,24 @@ def _process_table_fs(
     # Ledige filnavn: lob-mappa kan ha recordN-filer fra originalen (andre rader)
     alloc = LobNameAllocator(
         lambda d: [e.name for e in os.scandir(d) if e.is_file()] if os.path.isdir(d) else [])
+    # Leses/lages én gang per tabell — ikke per felt (config.json, mappe, sti)
+    stem_prefix = lob_stem_prefix("xrec")
+    table_lob_root = extract_dir / "content" / schema_folder / folder
+    lob_dirs: dict = {}           # kolonne → (Path, str)
+    made_dirs: set = set()
 
     # Den nye tabellfila skrives ved siden av den gamle og byttes inn i ett
     # trinn til slutt — et avbrudd kan da aldri etterlate en halv tabellfil
     tmp_path = xml_path.with_name(xml_path.name + ".tmp_hex")
+    pool = None if dry_run else ThreadPoolExecutor(
+        max_workers=_WRITE_THREADS, thread_name_prefix="hex-lob")
 
     try:
         # Les kilde-bytes én gang for header, pre/post-innhold og iterparse
         xml_src_bytes = xml_path.read_bytes()
         preamble = _extract_xml_preamble(xml_src_bytes)
         pre_content, post_content = extract_table_non_row_content(xml_src_bytes)
+        total_rows = xml_src_bytes.count(b"</row>")      # til fremdrift (0 = ukjent)
 
         # BLOB-kolonner med bare tekst → behandles som CLOB og omtypes.
         # Radversjonstellere → kort binærtype, verdiene blir stående inline.
@@ -692,8 +762,45 @@ def _process_table_fs(
             out.write(preamble + b"\n")
             out.write(pre_content)   # bevarer <!--Row count: N--> o.l.
 
+            # Rader venter her til LOB-filene deres er skrevet (se flush)
+            pending_rows: list = []    # (rad-element, hale-tekst) i radrekkefølge
+            jobs: list = []            # (sti, data, celle, opprinnelig tekst, attributter, rad, tagg)
+            pending_bytes = 0
+            root = None
+            t_start = last_gui = last_log = time.monotonic()
+
+            def flush() -> None:
+                nonlocal lob_written, pending_bytes
+                if jobs:
+                    failed = _write_lob_files(pool, [(j[0], j[1]) for j in jobs])
+                    for idx in sorted(failed):
+                        path, _data, cell, text, attrib, row_no, tag = jobs[idx]
+                        # Fila ble ikke skrevet: cellen beholder hex-verdien
+                        cell.attrib.clear()
+                        cell.attrib.update(attrib)
+                        cell.text = text
+                        lob_written -= 1
+                        stats["hex_exported"] = stats.get("hex_exported", 0) - 1
+                        try:
+                            os.unlink(path)
+                        except OSError:
+                            pass
+                        w(f"  [FEIL] LOB rad {row_no}/{tag}: {failed[idx]}", "feil")
+                    jobs.clear()
+                for row_el, tail in pending_rows:
+                    row_el.tail = tail
+                    _strip_ns_recursively(row_el)
+                    out.write(ET.tostring(row_el, encoding="utf-8"))
+                    row_el.clear()
+                pending_rows.clear()
+                pending_bytes = 0
+                if root is not None:
+                    root.clear()       # ellers blir hver (tømte) rad hengende i treet
+
             context = ET.iterparse(io.BytesIO(xml_src_bytes), events=("start", "end"))
             for event, elem in context:
+                if root is None:
+                    root = elem
                 if _strip_ns(elem.tag) != "row" or event != "end":
                     continue
 
@@ -705,8 +812,10 @@ def _process_table_fs(
                         continue
                     target_tag = f"c{col_index}"
                     is_blob    = col_index in blob_columns
-                    lob_dir    = (extract_dir / "content" / schema_folder
-                                  / folder / f"lob{col_index}")
+                    if col_index not in lob_dirs:
+                        _d = table_lob_root / f"lob{col_index}"
+                        lob_dirs[col_index] = (_d, str(_d))
+                    lob_dir, lob_dir_s = lob_dirs[col_index]
 
                     for child in elem:
                         if _strip_ns(child.tag).lower() != target_tag:
@@ -749,14 +858,20 @@ def _process_table_fs(
                                 stats["hex_blob_small_exported"] = (
                                     stats.get("hex_blob_small_exported", 0) + 1)
 
-                            filename   = (f"{alloc.take(str(lob_dir), lob_file_stem(row_counter, 'xrec'))}"
+                            filename   = (f"{alloc.take(lob_dir_s, f'{stem_prefix}{row_counter}')}"
                                           f".{ext}")
                             length     = len(data_bytes)
                             digest     = _md5_upper(data_bytes)
 
                             if not dry_run:
-                                lob_dir.mkdir(parents=True, exist_ok=True)
-                                (lob_dir / filename).write_bytes(data_bytes)
+                                if lob_dir_s not in made_dirs:
+                                    lob_dir.mkdir(parents=True, exist_ok=True)
+                                    made_dirs.add(lob_dir_s)
+                                # Skrives sammen med resten av bunken (flush)
+                                jobs.append((os.path.join(lob_dir_s, filename), data_bytes,
+                                             child, child.text, dict(child.attrib),
+                                             row_counter, target_tag))
+                                pending_bytes += length
 
                             lob_written += 1
                             stats["hex_exported"] = stats.get("hex_exported", 0) + 1
@@ -776,10 +891,40 @@ def _process_table_fs(
                             w(f"  [FEIL] LOB rad {row_counter}/{target_tag}: {exc}",
                               "feil")
 
-                _strip_ns_recursively(elem)
-                out.write(ET.tostring(elem, encoding="utf-8"))
-                elem.clear()
+                # Halen (linjeskiftet etter raden) tas vare på slik den er nå —
+                # tabellfila blir da byte for byte som ved skriving rad for rad
+                pending_rows.append((elem, elem.tail))
+                if (len(jobs) >= _BATCH_MAX_FILES or pending_bytes >= _BATCH_MAX_BYTES
+                        or len(pending_rows) >= _BATCH_MAX_ROWS):
+                    flush()
 
+                if not (row_counter & 0x3F):
+                    now = time.monotonic()
+                    gui_due = on_progress is not None and now - last_gui >= _PROGRESS_GUI_S
+                    log_due = now - last_log >= _PROGRESS_LOG_S
+                    if gui_due or log_due:
+                        used = now - t_start
+                        frac = min(1.0, row_counter / total_rows) if total_rows else 0.0
+                        eta = (f"ca. {_fmt_span(used * (1 - frac) / frac)} igjen"
+                               if frac >= 0.005 and used >= 20 else "")
+                        detail = (f"{_fnum(row_counter)}/{_fnum(total_rows)} rader"
+                                  if total_rows else f"{_fnum(row_counter)} rader")
+                        detail += f", {_fnum(lob_written)} filer skrevet"
+                        if lob_written and used >= 1:
+                            detail += f", {_fnum(int(lob_written / used))} filer/s"
+                        if gui_due:
+                            last_gui = now
+                            try:
+                                on_progress(frac, f"{table_name}: {detail}", eta)
+                            except Exception:
+                                pass
+                        if log_due:
+                            last_log = now
+                            w(f"    {table_name}: {int(frac * 100)} % — {detail}"
+                              + (f", {eta}" if eta else "")
+                              + f" ({_fmt_span(used)} brukt)", "info")
+
+            flush()
             out.write(post_content)  # bevarer <!--Finished at: ...-> o.l.
             out.write(b"</table>")
 
@@ -804,6 +949,8 @@ def _process_table_fs(
     except ET.ParseError as exc:
         raise RuntimeError(_table_parse_error(xml_path, table_name, exc)) from exc
     finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
         try:
             tmp_path.unlink(missing_ok=True)
         except Exception:
@@ -866,6 +1013,7 @@ def _process_table(
         return [n[len(pre):] for n in _all_names
                 if n.startswith(pre) and "/" not in n[len(pre):]]
     alloc = LobNameAllocator(_zip_names)
+    stem_prefix = lob_stem_prefix("xrec")     # innstillingen leses én gang, ikke per felt
 
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=".xml")
     os.close(tmp_fd)
@@ -948,7 +1096,7 @@ def _process_table(
                                 # gyldig — dekodes derfor til fil uansett størrelse
                                 stats["hex_blob_small_exported"] = (
                                     stats.get("hex_blob_small_exported", 0) + 1)
-                            filename   = (f"{alloc.take(lob_folder, lob_file_stem(row_counter, 'xrec'))}"
+                            filename   = (f"{alloc.take(lob_folder, f'{stem_prefix}{row_counter}')}"
                                           f".{ext}")
                             zip_path   = lob_folder + filename
                             length     = len(data_bytes)
@@ -1011,6 +1159,7 @@ _STAT_LABELS = {
     "hex_skipped":          "HEX-felt under terskel",
     "hex_inline_decoded":   "HEX-felt dekodet inline",
     "hex_blob_small_exported": "BLOB-felt under terskel → fil",
+    "lob_missing":          "LOB-filer som mangler",
     "columns_retyped":      "BLOB-kolonner omtypet",
     "rowversion_columns":   "Radversjonskolonner → BINARY",
     "rowversion_values":    "Radversjonsverdier (inline)",
@@ -1129,8 +1278,15 @@ class HexExtractOperation(BaseOperation):
         extract_dir = getattr(ctx, "extracted_path", None)
         if extract_dir and extract_dir.is_dir():
             w(f"  Pipeline-modus: bruker utpakket mappe {extract_dir}", "info")
+            stop_ev = ctx.metadata.get("stop_event")
+            stop = (lambda: stop_ev.is_set()) if stop_ev is not None else None
             try:
-                retyped = self._process_filesystem(extract_dir, stats, w, progress) or []
+                retyped = self._process_filesystem(extract_dir, stats, w, progress,
+                                                   stop) or []
+            except _HexStopped as exc:
+                w(f"  {exc}", "warn")
+                progress("finish", stats=stats)
+                return self._fail(str(exc), stats)
             except Exception as exc:
                 import traceback as _tb
                 w(f"  Feil: {exc}\n{_tb.format_exc()}", "feil")
@@ -1182,7 +1338,7 @@ class HexExtractOperation(BaseOperation):
             + self._rowversion_note(stats))
 
     def _process_filesystem(self, extract_dir: Path,
-                            stats: dict, w, progress) -> list[str]:
+                            stats: dict, w, progress, stop=None) -> list[str]:
         """
         Pipeline-modus: prosesser HEX CLOB direkte på utpakket filsystem.
         Endrer tableX.xml, LOB-filer, metadata.xml og tableX.xsd in-place.
@@ -1215,14 +1371,47 @@ class HexExtractOperation(BaseOperation):
         w("  Teller LOB-filer før uttrekket (for kontroll etterpå) …", "info")
         lob_before = _count_lob_files(extract_dir, w, "Før")
         retypes: list[dict] = []
-        for table_info in tables:
-            _process_table_fs(extract_dir, table_info, w, stats,
-                              dry_run=dry_run,
-                              min_text_length=min_text_length,
-                              retypes=retypes)
-        # Omtyp BLOB-kolonner som bare inneholdt tekst, og radversjonstellere
-        # (metadata.xml + .xsd)
-        _apply_retypes_fs(extract_dir, retypes, dry_run, w)
+
+        # Samlet fremdrift for steget: andel av tabellfilenes størrelse
+        def _xml_size(t: dict) -> int:
+            try:
+                return os.path.getsize(extract_dir / "content" / t["schema_folder"]
+                                       / t["folder"] / f"{t['folder']}.xml")
+            except OSError:
+                return 0
+        sizes = [_xml_size(t) for t in tables]
+        size_total = sum(sizes) or 1
+        size_done = 0
+        stopped_at: "int | None" = None
+        try:
+            for i, table_info in enumerate(tables):
+                if stop is not None and stop():
+                    stopped_at = i
+                    break
+                mark = len(retypes)
+
+                def _on_progress(frac, text, eta, _i=i, _base=size_done):
+                    progress("phase_progress",
+                             done=min(1000, int(1000 * (_base + frac * sizes[_i]) / size_total)),
+                             total=1000, eta=eta,
+                             text=f"Tabell {_i + 1}/{len(tables)} — {text}")
+                try:
+                    _process_table_fs(extract_dir, table_info, w, stats,
+                                      dry_run=dry_run,
+                                      min_text_length=min_text_length,
+                                      retypes=retypes,
+                                      on_progress=_on_progress)
+                except BaseException:
+                    # Tabellfila er urørt — da skal kolonnene heller ikke omtypes
+                    del retypes[mark:]
+                    raise
+                size_done += sizes[i]
+        finally:
+            # Omtyp BLOB-kolonner som bare inneholdt tekst, og radversjonstellere
+            # (metadata.xml + .xsd) — også når en senere tabell feilet eller
+            # kjøringen ble stoppet: tabellene som ER ferdige, har dekodet
+            # tekst i cellene og må ha typen som hører til
+            _apply_retypes_fs(extract_dir, retypes, dry_run, w)
         progress("phase_done")
 
         phase(3, "Validering")
@@ -1232,17 +1421,33 @@ class HexExtractOperation(BaseOperation):
         stats["lob_diff"]   = lob_after - lob_before
         # Radversjonsverdier som lå i småfiler er lest inn igjen — de filene
         # skal være borte
-        inlined = stats.get("rowversion_files_inlined", 0) if not dry_run else 0
-        if lob_after >= lob_before - inlined:
+        inlined  = stats.get("rowversion_files_inlined", 0) if not dry_run else 0
+        exported = stats.get("hex_exported", 0) if not dry_run else 0
+        missing  = exported - (lob_after - lob_before + inlined)
+        if lob_after < lob_before - inlined:
+            w(f"  [ADVARSEL] LOB-antall gikk ned: {lob_before} → {lob_after}",
+              "warn")
+        elif missing > 0:
+            # Hvert eksportert felt skal ha blitt én ny fil. Færre nye filer betyr
+            # at noen ble skrevet over en fil som fantes (navnekollisjon)
+            stats["lob_missing"] = missing
+            w(f"  [ADVARSEL] {_fnum(exported)} felt ble eksportert, men antall LOB-filer "
+              f"økte bare med {_fnum(lob_after - lob_before)} ({lob_before} → {lob_after}). "
+              f"{_fnum(missing)} fil(er) mangler — de kan ha blitt skrevet over en fil "
+              f"som fantes fra før. Kontroller resultatet før det tas i bruk.", "warn")
+        else:
             w(f"  LOB-validering OK: {lob_before} → {lob_after} "
               f"({lob_after - lob_before:+d})"
               + (f" — {inlined} radversjonsverdi(er) lest inn igjen fra småfiler"
                  if inlined else ""), "ok")
-        else:
-            w(f"  [ADVARSEL] LOB-antall gikk ned: {lob_before} → {lob_after}",
-              "warn")
         progress("phase_done")
-        return self._note_retypes(retypes, stats)
+        retyped = self._note_retypes(retypes, stats)
+        if stopped_at is not None:
+            raise _HexStopped(
+                f"Stoppet av bruker etter {stopped_at} av {len(tables)} tabeller. "
+                f"Tabellene som er ferdige, er endret; resten er urørt. Kjør steget "
+                f"på nytt for å fullføre.")
+        return retyped
 
     def _process(self, ctx, src_path: Path, dst_path: Path,
                  stats: dict, w, progress) -> list[str]:

@@ -35,6 +35,7 @@ import datetime
 import glob
 import hashlib
 import base64
+import bisect
 import io
 import json
 import os
@@ -50,10 +51,10 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
-from siard_workflow.core.atomic_write import write_bytes_atomic
+from siard_workflow.core.atomic_write import AtomicFile, replace_file, write_bytes_atomic
 from siard_workflow.core.base_operation import BaseOperation, OperationResult
 from siard_workflow.core.context import WorkflowContext
-from siard_workflow.core import external_lob
+from siard_workflow.core import external_lob, xml_stream
 from siard_workflow.core.lob_column_types import reconcile_lob_column_types
 from siard_workflow.core.blob_progress import (BlobProgress, PersistentRegistry,
                                               progress_path)
@@ -742,6 +743,102 @@ def _file_size_md5(path: Path) -> "tuple[bytes, bytes]":
     return str(size).encode(), h.hexdigest().upper().encode()
 
 
+def _name_suffix(name: str) -> str:
+    """Siste endelse i et filnavn — som Path(name).suffix, uten Path-objektet."""
+    return os.path.splitext(name)[1]
+
+
+# Filer per bunke i «Beholdes/omdøpes» (filsystemkallene gjøres parallelt)
+_KEEP_BATCH = 2000
+
+
+def _keep_or_rename(src: str, dst: "str | None") -> "tuple[int, int]":
+    """
+    Filsystemdelen for én LOB-fil som beholdes: (størrelse før, størrelse
+    etter). `dst` er det nye navnet, eller None når fila ikke bytter navn —
+    da er ett oppslag nok. Mangler fila, er størrelsen 0; et navnebytte som
+    ikke lar seg gjøre hoppes over (fila blir stående med det gamle navnet).
+    """
+    return _keep_or_rename_full(src, dst)[:2]
+
+
+def _keep_or_rename_full(src: str, dst: "str | None") -> "tuple[int, int, int]":
+    """
+    Som _keep_or_rename, og i tillegg når fila sist ble endret (mtime i
+    nanosekunder, 0 når fila mangler) — fra det samme oppslaget. Et navnebytte
+    endrer ikke tidspunktet. Brukes til å avgjøre om fila er urørt
+    (se _UnchangedLobs).
+    """
+    try:
+        st = os.stat(src)
+        fra, mtime, found = st.st_size, st.st_mtime_ns, True
+    except OSError:
+        fra, mtime, found = 0, 0, False
+    if dst is None:
+        return fra, fra, mtime
+    if found:
+        try:
+            os.rename(src, dst)
+        except Exception:
+            pass
+    try:
+        til = os.stat(dst).st_size
+    except OSError:
+        til = fra
+    return fra, til, mtime
+
+
+def _keep_or_rename_many(jobs) -> list:
+    return [_keep_or_rename(src, dst) for src, dst in jobs]
+
+
+def _keep_or_rename_many_full(jobs) -> list:
+    return [_keep_or_rename_full(src, dst) for src, dst in jobs]
+
+
+def _keep_jobs_depend(jobs) -> bool:
+    """
+    Sann når rekkefølgen i bunken betyr noe: et navnebytte har som mål et navn
+    en annen fil i bunken har (eller skal bort fra), eller to filer skal til
+    samme navn. Da avgjør rekkefølgen hvilket navnebytte som lykkes.
+    """
+    srcs = [src.lower() for src, _dst in jobs]
+    src_set = set(srcs)
+    seen: set = set()
+    for own, (_src, dst) in zip(srcs, jobs):
+        if dst is None:
+            continue
+        d = dst.lower()
+        if (d != own and d in src_set) or d in seen:
+            return True
+        seen.add(d)
+    return False
+
+
+def _keep_or_rename_batch(jobs, pool=None, workers: int = 1,
+                          full: bool = False) -> list:
+    """
+    _keep_or_rename for en bunke filer, svarene i samme rekkefølge som `jobs`.
+    Filene behandles parallelt i `pool` — unntatt når navnebyttene i bunken
+    avhenger av hverandre; da tas de én og én i rekkefølge, som før.
+    Med `full` er hvert svar (størrelse før, størrelse etter, mtime).
+    """
+    many = _keep_or_rename_many_full if full else _keep_or_rename_many
+    if pool is None or len(jobs) < 2 or _keep_jobs_depend(jobs):
+        return many(jobs)
+    step = max(1, -(-len(jobs) // (max(1, workers) * 2)))
+    out: list = []
+    for part in pool.map(many,
+                         [jobs[k:k + step] for k in range(0, len(jobs), step)]):
+        out.extend(part)
+    return out
+
+
+def _file_size(path: Path) -> bytes:
+    """Lengden på en fil som i _file_size_md5 — uten å lese innholdet."""
+    return str(os.stat(path).st_size).encode()
+
+
 def _make_ref_lookup(ren_bytes: "dict[bytes, bytes]", ren_paths: "dict[bytes, Path]",
                      col_ren_bytes: "dict[int, dict[bytes, bytes]] | None" = None,
                      col_ren_paths: "dict[int, dict[bytes, Path]] | None" = None):
@@ -772,7 +869,8 @@ def _make_ref_lookup(ren_bytes: "dict[bytes, bytes]", ren_paths: "dict[bytes, Pa
 
 def _patch_line_refs(line: bytes, lookup,
                      comments: "dict[bytes, str] | None" = None,
-                     digests: "dict | None" = None
+                     digests: "dict | None" = None,
+                     unchanged: "_UnchangedLobs | None" = None
                      ) -> "tuple[bytes, int, list[str]]":
     """
     Erstatt filnavn, length og digest for hver filreferanse i en XML-linje.
@@ -781,6 +879,8 @@ def _patch_line_refs(line: bytes, lookup,
     <cN>-element — også når hele raden står på én linje. length= og digest=
     oppdateres bare i SAMME element, fra den nye filen på disk (eller fra
     `digests` {sti: (lengde, md5)} når de er beregnet på forhånd).
+    En fil i `unchanged` er ikke rørt av konverteringen: da rettes bare
+    filnavnet (om det er nytt), og length/digest blir stående som de er.
     Returnerer (ny_linje, antall_endringer, konverteringskommentarer).
     """
     n = 0
@@ -805,22 +905,45 @@ def _patch_line_refs(line: bytes, lookup,
             new_basename, new_path, orig_base = hit
             new_name = (key.rsplit(b"/", 1)[0] + b"/" + new_basename) if b"/" in key \
                 else new_basename
+            untouched = unchanged is not None and new_path in unchanged
+            if untouched:
+                unchanged.count_kept()
+                if new_name == key and not (comments and comments.get(orig_base)):
+                    # Urørt fil med samme navn: referansen stemmer som den står
+                    pos = end + 1
+                    continue
             line = line[:start] + new_name + line[end:]
             n += 1
             pos = start + len(new_name) + 1
             el_start = max(el_start, 0)
             el_end = line.find(b">", pos - 1)
             el_end = len(line) if el_end == -1 else el_end + 1
-            try:
-                sd = digests.get(new_path) if digests else None
-                size, digest = sd if sd else _file_size_md5(new_path)
-                elem = line[el_start:el_end]
-                elem = _RE_ATTR_LENGTH.sub(lambda a: a[1] + a[2] + size + a[2], elem)
-                elem = _RE_ATTR_DIGEST.sub(lambda a: a[1] + a[2] + digest + a[2], elem)
-                line = line[:el_start] + elem + line[el_end:]
-                pos = el_start + len(elem)
-            except OSError:
-                pass   # fil ikke tilgjengelig — behold gammel verdi
+            elem = line[el_start:el_end]
+            # Den nye fila åpnes bare når elementet faktisk har noe som skal
+            # oppdateres: MD5 krever at hele fila leses, lengden alene bare et
+            # oppslag — og uten noen av dem trengs fila ikke i det hele tatt.
+            # En urørt fil har fortsatt lengden og kontrollsummen som står der.
+            want_digest = not untouched and _RE_ATTR_DIGEST.search(elem) is not None
+            want_length = not untouched and _RE_ATTR_LENGTH.search(elem) is not None
+            if not (want_digest or want_length):
+                pos = el_end
+            else:
+                try:
+                    sd = digests.get(new_path) if digests else None
+                    if want_digest:
+                        if not sd or sd[1] is None:
+                            sd = _file_size_md5(new_path)
+                    elif not sd:
+                        sd = (_file_size(new_path), None)
+                    size, digest = sd
+                    elem = _RE_ATTR_LENGTH.sub(lambda a: a[1] + a[2] + size + a[2], elem)
+                    if want_digest:
+                        elem = _RE_ATTR_DIGEST.sub(
+                            lambda a: a[1] + a[2] + digest + a[2], elem)
+                    line = line[:el_start] + elem + line[el_end:]
+                    pos = el_start + len(elem)
+                except OSError:
+                    pass   # fil ikke tilgjengelig — behold gammel verdi
             if comments:
                 c = comments.get(orig_base)
                 if c and c not in notes:
@@ -905,8 +1028,107 @@ class _DigestCache:
         return len(self._d)
 
 
-def _ref_targets(line: bytes, lookup) -> "list[Path]":
-    """Nye filer en linje refererer til (samme oppslag som _patch_line_refs)."""
+def _fs_clock_ns(folder) -> "int | None":
+    """
+    Klokka slik filsystemet i `folder` ser den akkurat nå (endringstiden på en
+    fil som nettopp er laget der), i nanosekunder. Filenes tidspunkt settes av
+    filsystemet — på en nettverksdisk av serveren — og kan ikke sammenlignes
+    med klokka på denne maskinen.
+    """
+    try:
+        fd, name = tempfile.mkstemp(prefix=".siard_klokke_", dir=str(folder))
+    except OSError:
+        return None
+    try:
+        return os.fstat(fd).st_mtime_ns
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+            os.unlink(name)
+        except OSError:
+            pass
+
+
+class _UnchangedLobs:
+    """
+    LOB-filer BLOB-konverteringen ikke har rørt: de ble beholdt (kanskje med
+    nytt navn), og ble sist endret før steget startet. For dem står riktig
+    lengde og kontrollsum allerede i tableX.xml, så oppdateringen av
+    tabellfilene lar de verdiene stå — uten oppslag i filsystemet og uten å
+    lese fila. For 1,4 mill. urørte filer tok det ellers et kvarter.
+
+    En fil regnes bare som urørt når den er lagt til med add() — og aldri
+    etter touch(), som kalles for alt steget skriver til (konverterte filer,
+    Ghostscript-etterbehandling). Kompakt: hash av stien, 8 byte per fil.
+    """
+
+    # Filsystemer med grov tidsoppløsning (FAT: 2 s) — filer endret så tett
+    # opp til stegets start regnes ikke som urørte
+    MARGIN_NS = 2_000_000_000
+
+    def __init__(self, started_ns: int) -> None:
+        import array as _array
+        self.before_ns = int(started_ns) - self.MARGIN_NS
+        self._keys = _array.array("q")
+        self._sorted = True
+        self._touched: set = set()
+        self._lock = threading.Lock()
+        self.kept = 0                  # referanser der length/digest ble stående
+
+    @staticmethod
+    def _key(path) -> int:
+        return hash(os.path.normcase(os.fspath(path)))
+
+    def add(self, path, mtime_ns: int) -> bool:
+        """Registrer en beholdt fil. Sann når den regnes som urørt."""
+        if not mtime_ns or mtime_ns >= self.before_ns:
+            return False
+        with self._lock:
+            self._keys.append(self._key(path))
+            self._sorted = False
+        return True
+
+    def touch(self, path) -> None:
+        """Fila er (eller blir) skrevet til av steget — ikke lenger urørt."""
+        with self._lock:
+            self._touched.add(self._key(path))
+
+    def freeze(self) -> None:
+        """Gjør klar for oppslag (kalles før tabellfilene oppdateres)."""
+        import array as _array
+        with self._lock:
+            if not self._sorted:
+                self._keys = _array.array("q", sorted(self._keys))
+                self._sorted = True
+
+    def __contains__(self, path) -> bool:
+        if not self._sorted:
+            self.freeze()
+        k = self._key(path)
+        if k in self._touched:
+            return False
+        keys = self._keys
+        i = bisect.bisect_left(keys, k)
+        return i < len(keys) and keys[i] == k
+
+    def count_kept(self) -> None:
+        with self._lock:
+            self.kept += 1
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+
+def _ref_needs(line: bytes, lookup,
+               unchanged: "_UnchangedLobs | None" = None) -> "list[tuple[Path, bool]]":
+    """
+    Nye filer en linje refererer til (samme oppslag som _patch_line_refs), og
+    om elementet har en digest= som krever at fila leses. Uten digest= trengs
+    bare lengden — og uten length= ingenting. Filer i `unchanged` er urørt og
+    trengs ikke.
+    """
     out = []
     for marker in _REF_MARKERS:
         pos = 0
@@ -921,10 +1143,20 @@ def _ref_targets(line: bytes, lookup) -> "list[Path]":
             el_start = line.rfind(b"<", 0, idx)
             m = _RE_CELL_TAG.match(line, el_start) if el_start >= 0 else None
             hit = lookup(line[start:end], int(m.group(1)) if m else None)
-            if hit is not None:
-                out.append(hit[1])
+            if hit is not None and not (unchanged is not None and hit[1] in unchanged):
+                el_end = line.find(b">", end)
+                elem = line[max(el_start, 0):len(line) if el_end == -1 else el_end + 1]
+                if b"digest=" in elem:
+                    out.append((hit[1], True))
+                elif b"length=" in elem:
+                    out.append((hit[1], False))
             pos = end + 1
     return out
+
+
+def _ref_targets(line: bytes, lookup) -> "list[Path]":
+    """Nye filer en linje trenger lengde eller MD5 fra (se _ref_needs)."""
+    return [p for p, _md5 in _ref_needs(line, lookup)]
 
 
 def _safe_size_md5(path: Path) -> "tuple[bytes, bytes] | None":
@@ -934,44 +1166,84 @@ def _safe_size_md5(path: Path) -> "tuple[bytes, bytes] | None":
         return None
 
 
+def _safe_size(path: Path) -> "bytes | None":
+    try:
+        return _file_size(path)
+    except OSError:
+        return None
+
+
 # Tråder som leser nye filer og beregner MD5 parallelt (I/O + hashlib slipper GIL)
 _HASH_WORKERS = max(2, min(8, (os.cpu_count() or 4)))
 _PATCH_BATCH = 2000
+# Uten en av disse finnes ingen filreferanse på linja («fileName» har «file» i seg)
+_REF_LINE_NEEDLES = (b"file", b"href")
+
+
+def _prefetch_digests(lines, lookup, pool=None,
+                      known: "_DigestCache | None" = None,
+                      unchanged: "_UnchangedLobs | None" = None) -> dict:
+    """
+    {sti: (lengde, MD5 eller None)} for de nye filene `lines` refererer til.
+    MD5 hentes fra `known` (registrert under konverteringen) eller beregnes
+    parallelt (pool) — men bare for referanser som har en digest=. Referanser
+    med bare length= får lengden fra et oppslag, uten at fila leses. Urørte
+    filer (`unchanged`) slås ikke opp i det hele tatt.
+    """
+    cache: dict = {}
+    if pool is None and known is None:
+        return cache
+    need_md5: set = set()
+    need_size: set = set()
+    for ln in lines:
+        for path, md5 in _ref_needs(ln, lookup, unchanged):
+            (need_md5 if md5 else need_size).add(path)
+    need_size -= need_md5
+    if need_md5:
+        targets = list(need_md5)
+        if known is None:
+            found = [None] * len(targets)
+        elif pool is not None and len(targets) > 1:
+            found = list(pool.map(known.get, targets))     # stat parallelt
+        else:
+            found = [known.get(t) for t in targets]
+        missing = []
+        for t, r in zip(targets, found):
+            if r:
+                cache[t] = r
+            else:
+                missing.append(t)
+        if pool is not None and len(missing) > 1:
+            for t, r in zip(missing, pool.map(_safe_size_md5, missing)):
+                if r:
+                    cache[t] = r
+    if pool is not None and len(need_size) > 1:
+        sizes = list(need_size)
+        for t, r in zip(sizes, pool.map(_safe_size, sizes)):
+            if r is not None:
+                cache[t] = (r, None)
+    return cache
 
 
 def _patch_lines(lines, lookup, comments=None, pool=None, batch: int = _PATCH_BATCH,
-                 known: "_DigestCache | None" = None):
+                 known: "_DigestCache | None" = None,
+                 unchanged: "_UnchangedLobs | None" = None):
     """
     Gi (linje, antall_endringer) i samme rekkefølge som `lines`. Linjene tas i
     bunter: lengde/MD5 for de nye filene i bunten hentes fra `known` (registrert
     under konverteringen) eller beregnes parallelt (pool), deretter oppdateres
     linjene. Kommentarer legges etter noden.
+
+    Tabellfilene oppdateres med _patch_block, som gir samme resultat uten å ta
+    ut hver linje. Denne varianten er fasiten den sammenlignes mot i testene.
     """
     def run(buf):
-        cache: dict = {}
-        if pool is not None or known is not None:
-            targets = {t for ln in buf if (b"file" in ln or b"href" in ln)
-                       for t in _ref_targets(ln, lookup)}
-            missing = []
-            targets = list(targets)
-            if known is None:
-                found = [None] * len(targets)
-            elif pool is not None and len(targets) > 1:
-                found = list(pool.map(known.get, targets))     # stat parallelt
-            else:
-                found = [known.get(t) for t in targets]
-            for t, r in zip(targets, found):
-                if r:
-                    cache[t] = r
-                else:
-                    missing.append(t)
-            if pool is not None and len(missing) > 1:
-                for t, r in zip(missing, pool.map(_safe_size_md5, missing)):
-                    if r:
-                        cache[t] = r
+        cache = _prefetch_digests(
+            [ln for ln in buf if b"file" in ln or b"href" in ln],
+            lookup, pool, known, unchanged)
         for ln in buf:
             if b"file" in ln or b"href" in ln:
-                new, n, notes = _patch_line_refs(ln, lookup, comments, cache)
+                new, n, notes = _patch_line_refs(ln, lookup, comments, cache, unchanged)
                 if n:
                     for note in notes:
                         new = _append_xml_comment_to_line(new, note)
@@ -987,6 +1259,50 @@ def _patch_lines(lines, lookup, comments=None, pool=None, batch: int = _PATCH_BA
             buf = []
     if buf:
         yield from run(buf)
+
+
+def _patch_block(buf: bytes, lookup, comments=None, pool=None,
+                 batch: int = _PATCH_BATCH,
+                 known: "_DigestCache | None" = None,
+                 unchanged: "_UnchangedLobs | None" = None) -> "tuple[list, int]":
+    """
+    Som _patch_lines over hver linje i `buf` (hele linjer), men bare linjene
+    som kan ha en filreferanse blir tatt ut og behandlet — resten kopieres som
+    de står. Returnerer (biter som til sammen er den nye bufferen, antall
+    endringer).
+
+    En tabellfil har typisk én liten celle per linje, og de aller fleste
+    linjene har ingen filreferanse. Å gå gjennom dem én og én i Python tok
+    15–20 minutter per GB-stor tabell; her finner et bytesøk de aktuelle
+    linjene direkte.
+    """
+    import itertools
+    spans = xml_stream.lines_with(buf, _REF_LINE_NEEDLES)
+    parts: list = []
+    pos = 0
+    updates = 0
+    while True:
+        group = list(itertools.islice(spans, batch))
+        if not group:
+            break
+        lines = [buf[s:e] for s, e in group]
+        cache = _prefetch_digests(lines, lookup, pool, known, unchanged)
+        for (s, e), ln in zip(group, lines):
+            new, n, notes = _patch_line_refs(ln, lookup, comments, cache, unchanged)
+            if not n:
+                continue
+            for note in notes:
+                new = _append_xml_comment_to_line(new, note)
+            if pos < s:
+                parts.append(buf[pos:s])
+            parts.append(new)
+            pos = e
+            updates += n
+    if not updates:
+        return [buf], 0
+    if pos < len(buf):
+        parts.append(buf[pos:])
+    return parts, updates
 
 
 def _patch_line_with_digest(
@@ -1212,6 +1528,8 @@ def _build_lob_type_col_map(xml_path: Path,
         'MSG','EML','TIFF','TIF','JPG','JPEG','PNG','BMP','GIF','ZIP','CSV',
         'WPD','WRI','LWP',
     }
+    if not table_blob_list:
+        return {}   # uten LOB-filer finnes ingen kobling — ikke les fila
     blob_basenames: set[str] = {PurePosixPath(p).name for p in table_blob_list}
     lob_to_types:  dict[str, set[str]] = {}
 
@@ -1258,10 +1576,16 @@ def _build_lob_type_col_map(xml_path: Path,
     return {k: sorted(v) for k, v in lob_to_types.items()}
 
 
+_HINT_FILE_RE = re.compile(rb'file="([^"]+)"')
+_HINT_TYPE_RE = re.compile(rb'<c\d+>([A-Za-z]{2,8})</c\d+>')
+_HINT_ROW_START_RE = re.compile(rb'<row[ >]')
+
+
 def _build_type_hints_from_xml(xml_path: Path,
-                               table_blob_list: list[str]) -> dict[str, str]:
+                               table_blob_list: list[str],
+                               tick=None) -> dict[str, str]:
     """
-    Skann tableX.xml linje for linje og bygg {filnavn: ext}-mapping
+    Skann tableX.xml rad for rad og bygg {filnavn: ext}-mapping
     basert på type-kolonner i radene.
 
     Strategi: for hver rad som har en LOB-kolonne med file="recN.txt",
@@ -1270,7 +1594,14 @@ def _build_type_hints_from_xml(xml_path: Path,
     når filinnholdet ikke har tydelig magic header.
 
     Returnerer kun hints for filer som faktisk er i table_blob_list.
+
+    Fila leses i biter og deles på </row>; bare rader med en filreferanse
+    undersøkes. Det gir samme svar som å gå linje for linje, men en tabell
+    med hundre millioner korte linjer tar sekunder i stedet for mange
+    minutter. `tick(posisjon)` kalles for hver bit.
     """
+    if not table_blob_list:
+        return {}   # uten LOB-filer finnes ingen hint — ikke les fila
     # Kjente type-strenger -> ext
     _TYPE_MAP: dict[str, str] = {
         "RTF": "rtf", "DOC": "doc", "DOCX": "docx",
@@ -1292,48 +1623,57 @@ def _build_type_hints_from_xml(xml_path: Path,
 
     result: dict[str, str] = {}
 
-    # Chunk-basert linje-for-linje lesing — håndterer store XML-filer
-    # En rad strekker seg over flere linjer, så vi samler til </row>
+    def _one_row(row_bytes: bytes) -> None:
+        # Finn file="..." i raden
+        file_matches = _HINT_FILE_RE.findall(row_bytes)
+        if not file_matches:
+            return
+
+        # Finn type-verdier: alle tekst-noder som er kjente typer
+        row_type: str = ""
+        for tv in _HINT_TYPE_RE.findall(row_bytes):
+            tv_up = tv.decode("utf-8", errors="ignore").strip().upper()
+            if tv_up in _TYPE_MAP:
+                row_type = _TYPE_MAP[tv_up]
+                break
+        if not row_type:
+            return
+
+        # Knytt type til alle LOB-filer i raden
+        for fname_b in file_matches:
+            fname = fname_b.decode("utf-8", errors="ignore")
+            basename = PurePosixPath(fname).name
+            if basename in blob_basenames:
+                result[basename] = row_type
+
     try:
-        row_buf: list[bytes] = []
-        in_row = False
+        carry = b""
+        pos = 0
         with open(xml_path, "rb") as f:
-            for line in f:
-                if b"<row>" in line or b"<row " in line:
-                    in_row = True
-                    row_buf = [line]
-                elif in_row:
-                    row_buf.append(line)
-                # Raden er ferdig — også når hele <row>…</row> står på én linje
-                if in_row and b"</row>" in line:
-                    in_row = False
-                    row_bytes = b"".join(row_buf)
-
-                    # Finn file="..." i raden
-                    file_matches = re.findall(
-                        rb'file="([^"]+)"', row_bytes)
-                    if not file_matches:
-                        continue
-
-                    # Finn type-verdier: alle tekst-noder som er kjente typer
-                    text_vals = re.findall(
-                        rb'<c\d+>([A-Za-z]{2,8})</c\d+>', row_bytes)
-                    row_type: str = ""
-                    for tv in text_vals:
-                        tv_up = tv.decode("utf-8", errors="ignore").strip().upper()
-                        if tv_up in _TYPE_MAP:
-                            row_type = _TYPE_MAP[tv_up]
-                            break
-
-                    if not row_type:
-                        continue
-
-                    # Knytt type til alle LOB-filer i raden
-                    for fname_b in file_matches:
-                        fname = fname_b.decode("utf-8", errors="ignore")
-                        basename = PurePosixPath(fname).name
-                        if basename in blob_basenames:
-                            result[basename] = row_type
+            while True:
+                block = f.read(xml_stream.CHUNK_SIZE)
+                if not block:
+                    break
+                pos += len(block)
+                buf = carry + block if carry else block
+                cut = buf.rfind(b"</row>")
+                if cut < 0:
+                    carry = buf        # raden er ikke ferdig ennå
+                    continue
+                cut += 6
+                carry = buf[cut:]
+                done = buf[:cut]
+                if b'file="' in done:
+                    for seg in done.split(b"</row>"):
+                        if b'file="' not in seg:
+                            continue
+                        # Raden begynner ved <row> — det som står foran
+                        # (kommentarer mellom radene) hører ikke til den
+                        m = _HINT_ROW_START_RE.search(seg)
+                        if m is not None:
+                            _one_row(seg[m.start():])
+                if tick is not None:
+                    tick(pos)
 
     except Exception:
         pass
@@ -1398,6 +1738,53 @@ def _is_wpt_inline_text(text: str) -> bool:
     if stripped.startswith('{\\rtf1'):
         return True
     return False
+
+
+# ── Grovsortering før inline-sjekken ─────────────────────────────────────────
+# Det som må stå i fila for at _has_inline_candidates skal kunne svare True:
+#   • et element med et av _INLINE_TAGS-navnene («<blob», ev. «<ns:blob»)
+#   • teksten «rtf1» (inline RTF: «\rtf1» eller «{\rtf1»)
+#   • en starttagg for en LOB-kolonne som kan ha tekstinnhold
+# Navn som begynner med et annet navn i settet («blobvalue» ⊃ «blob») trenger
+# ikke egen søkestreng.
+_INLINE_TAG_STEMS = sorted(
+    t for t in _INLINE_TAGS
+    if not any(t != o and t.startswith(o) for o in _INLINE_TAGS))
+_INLINE_NEEDLES = tuple(
+    [b"rtf1"] + [p + t.encode("ascii")
+                 for t in _INLINE_TAG_STEMS for p in (b"<", b":")])
+# Alle navnene inneholder «lob» eller «largeobject»
+_INLINE_GATES = (b"rtf1", b"lob", b"largeobject")
+_EXTERNAL_REF_ATTR_RE = re.compile(
+    rb'\s(?:file|fileName|href)\s*=\s*(?:"[^"]|\'[^\'])')
+
+
+def _lob_cell_may_have_text(tag: bytes) -> bool:
+    """
+    Kan denne starttaggen høre til en celle med inline-tekst? Nei når den er
+    selvlukkende, eller peker til en ekstern fil (samme tre attributter som
+    den nøyaktige sjekken ser etter).
+    """
+    if tag.endswith(b"/>"):
+        return False
+    return _EXTERNAL_REF_ATTR_RE.search(tag) is None
+
+
+def _may_have_inline(xml_source, lob_col_map: dict, tick=None,
+                     chunk_size: int = xml_stream.CHUNK_SIZE) -> bool:
+    """
+    False når tabellfila helt sikkert ikke har inline LOB-innhold, True når
+    den må undersøkes nøyere. Se xml_stream.may_contain.
+    """
+    start_tag_re = None
+    if lob_col_map:
+        nums = "|".join(str(int(n)) for n in sorted(lob_col_map))
+        start_tag_re = re.compile(
+            rb"[<:]c(?:" + nums.encode("ascii") + rb")(?=[\s>])")
+    return xml_stream.may_contain(
+        xml_source, needles=_INLINE_NEEDLES, gates=_INLINE_GATES,
+        start_tag_re=start_tag_re, accept_tag=_lob_cell_may_have_text,
+        chunk_size=chunk_size, tick=tick)
 
 
 def _read_col_metadata(metadata_path: Path) -> dict[str, dict]:
@@ -1547,12 +1934,6 @@ def _checksum(data: bytes, algo: str) -> str:
     return h.hexdigest()
 
 
-def _available_memory_bytes() -> "int | None":
-    """Ledig fysisk minne (bytes) — se siard_workflow.core.sysmem."""
-    from siard_workflow.core import sysmem
-    return sysmem.available_memory_bytes()
-
-
 def _get_stream_inline_threshold_bytes() -> int:
     """
     DOM→streaming-terskel i bytes. Leser `siard_stream_inline_threshold_mb` fra
@@ -1598,7 +1979,9 @@ def _decode_inline_lob_text(text: str) -> "tuple[bytes, str]":
 
 
 def _local(tag: str) -> str:
-    return _NS_RE.sub("", tag)
+    # Kommentarer og prosesseringsinstruksjoner har en funksjon som tag
+    # (ET.Comment) — de har ikke noe elementnavn
+    return _NS_RE.sub("", tag) if isinstance(tag, str) else ""
 
 
 def _ns_prefix(tag: str) -> str:
@@ -1738,6 +2121,113 @@ def _load_resume_done_set(resume_json: Path) -> set[str]:
         return set()
 
 
+_SCHEMA_DIR_RE = re.compile(r"^schema\d+$", re.IGNORECASE)
+_TABLE_DIR_RE  = re.compile(r"^table\d+$",  re.IGNORECASE)
+
+
+def _scan_content_tree(extract_dir: Path, tick=None) -> "tuple[dict, dict]":
+    """
+    List filene under ``content/`` i en utpakket SIARD. Returnerer
+    (table_blobs, table_xml_map):
+
+      table_blobs    {"schemaN/tableM": [arkivnavn for LOB-filene, …]}
+      table_xml_map  {"schemaN/tableM": arkivnavn for tableM.xml}
+
+    Arkivnavn er stier relativt til extract_dir med «/». Uttrekk uten
+    schema-nivå (content/tableM/…) får nøkkelen "tableM/tableM".
+
+    Går mappene med os.scandir og bygger navnene som tekst. Før ble treet
+    listet med ``list(content_dir.rglob("*"))``: ett Path-objekt per fil som
+    ble holdt i minnet gjennom hele steget (ca. 1 KB per fil — 6 GB ved
+    6 millioner LOB-filer, des. 2026) og ett stat-kall per fil.
+
+    Rekkefølgen er den samme som rglob("*") gir (Python 3.13+), så filene
+    behandles i samme rekkefølge som før: først innholdet i content/, og for
+    hver mappe som tas av stabelen (sist lagt på først) listes innholdet i
+    undermappene dens, i mapperekkefølge.
+
+    ``tick(antall filer så langt)`` kalles jevnlig — til fremdrift.
+    """
+    table_blobs:   dict = defaultdict(list)
+    table_xml_map: dict = {}
+    content_dir = os.path.join(str(extract_dir), "content")
+    if not os.path.isdir(content_dir):
+        return table_blobs, table_xml_map
+    n_files = 0
+
+    def list_dir(dir_path: str, rel: tuple) -> list:
+        """Registrer filene i mappa; returner undermappene [(sti, ledd), …]."""
+        nonlocal n_files
+        subdirs: list = []
+        try:
+            it = os.scandir(dir_path)
+        except OSError:
+            return subdirs
+        # Hva filene i DENNE mappa er, avgjøres av mappas plass i treet
+        depth = len(rel) + 1                        # antall ledd i filenes arkivnavn
+        # Standard SIARD: content/schemaX/tableX/...
+        in_s = (depth >= 4 and bool(_SCHEMA_DIR_RE.match(rel[1]))
+                and bool(_TABLE_DIR_RE.match(rel[2])))
+        # No-schema SIARD: content/tableX/...
+        in_t = not in_s and depth >= 3 and bool(_TABLE_DIR_RE.match(rel[1]))
+        if in_s:
+            table_key, xml_depth = f"{rel[1]}/{rel[2]}", 4
+        elif in_t:
+            table_key, xml_depth = f"{rel[1]}/{rel[1]}", 3
+        else:
+            table_key, xml_depth = None, 0
+        prefix = "/".join(rel) + "/"
+        with it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append((entry.path, rel + (entry.name,)))
+                        continue
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                n_files += 1
+                if tick is not None and not (n_files & 0x3FF):
+                    tick(n_files)
+                if table_key is None:
+                    continue
+                name_lower = entry.name.lower()
+                if name_lower.endswith(".xml"):
+                    if depth == xml_depth:
+                        table_xml_map[table_key] = prefix + entry.name
+                elif not name_lower.endswith(".xsd"):
+                    table_blobs[table_key].append(prefix + entry.name)
+        return subdirs
+
+    stack = [list_dir(content_dir, ("content",))]
+    while stack:
+        for sub_path, sub_rel in stack.pop():
+            stack.append(list_dir(sub_path, sub_rel))
+    return table_blobs, table_xml_map
+
+
+def _exc_text(exc: BaseException) -> str:
+    """Feilteksten, eller feiltypen når teksten er tom (MemoryError har ingen)."""
+    if isinstance(exc, MemoryError):
+        return "for lite ledig minne"
+    return str(exc) or type(exc).__name__
+
+
+def _note_table_problem(stats: "dict | None", xml_sti: str, what: str) -> None:
+    """
+    Husk at en tabellfil ikke ble fullstendig behandlet. Listen vises i
+    oppsummeringen, i sluttsammendraget og i kjørerapporten — en tabell som
+    hoppes over skal aldri bare stå som én linje midt i loggen.
+    """
+    if stats is None:
+        return
+    item = f"{xml_sti}: {what}"
+    items = stats.setdefault("tables_unchecked", [])
+    if item not in items:
+        items.append(item)
+
+
 def _collect_external_blobs(
         table_xml_map: dict[str, str],
         extract_dir: Path,
@@ -1745,7 +2235,8 @@ def _collect_external_blobs(
         all_blobs: list[str],
         table_blobs: dict,
         w,
-        siard_path: "Path | None" = None) -> tuple[list[str], dict[str, str],
+        siard_path: "Path | None" = None,
+        stats: "dict | None" = None) -> tuple[list[str], dict[str, str],
                     dict[str, list[dict]], dict[str, int]]:
     """
     Skann alle tableX.xml-filer for file="..."-referanser som IKKE ble funnet
@@ -1771,6 +2262,10 @@ def _collect_external_blobs(
       - ref_format_counts er {"basename"|"lob_relative"|"full_relative"|"other": int}
         for alle file=-refs analysert. Brukes til å advare om uvanlige
         formater som kan gi problemer hos noen SIARD-konsumenter.
+
+    Tabellfilene leses i biter (xml_stream), så minnebruken er den samme
+    uansett filstørrelse. En tabellfil som ikke lar seg lese, meldes som feil
+    og føres opp i stats["tables_unchecked"] — den hoppes aldri over i stillhet.
     """
     _known_basenames = {PurePosixPath(p).name for p in all_blobs}
     _known_paths     = set(all_blobs)
@@ -1814,18 +2309,26 @@ def _collect_external_blobs(
             return "full_relative"
         return "other"
 
+    def _refs_in(xml_file: Path, xml_sti: str):
+        # Feil ved lesing av tabellfila fanges her; feil i behandlingen av en
+        # referanse (løkka under) går videre som før
+        try:
+            yield from xml_stream.iter_file_refs(xml_file)
+        except (OSError, MemoryError) as exc:
+            w(f"  [FEIL] {xml_sti}: filreferansene kunne ikke leses "
+              f"({_exc_text(exc)}) — tabellen er IKKE kontrollert mot filene "
+              f"på disk.", "feil")
+            _note_table_problem(
+                stats, xml_sti,
+                f"filreferansene ble ikke kontrollert ({_exc_text(exc)})")
+
     for table_key, xml_sti in table_xml_map.items():
         xml_file = extract_dir / xml_sti
         if not xml_file.exists():
             continue
-        try:
-            xml_bytes = xml_file.read_bytes()
-        except Exception:
-            continue
 
-        refs = re.findall(rb'file=["\']([^"\']+)["\']', xml_bytes)
-        for ref_b in refs:
-            ref = ref_b.decode("utf-8", errors="replace").replace("\\", "/")
+        for ref_b in _refs_in(xml_file, xml_sti):
+            ref = xml_stream.normalize_ref(ref_b)
             basename = PurePosixPath(ref).name
 
             # Klassifiser ALLE refs (også de som finsystem-scan allerede fant)
@@ -1948,47 +2451,44 @@ def _annotate_missing_refs_in_xml(extract_dir: Path,
         xml_file = extract_dir / xml_sti
         if not xml_file.exists():
             continue
+
+        # Hver referanse annoteres én gang, der den står første gang
+        pending: dict[str, str] = {}
+        for it in items:
+            pending.setdefault(it["ref"], it["reason"])
+        n_here = 0
+
+        # Linje for linje fra disk til en midlertidig fil som byttes inn i ett
+        # trinn — tabellfila leses aldri inn i minnet
         try:
-            xml_bytes = xml_file.read_bytes()
-        except Exception:
+            with AtomicFile(xml_file) as out:
+                with open(xml_file, "rb") as src:
+                    for line in src:
+                        if pending and b"file=" in line:
+                            for m in xml_stream.FILE_REF_RE.finditer(line):
+                                ref = xml_stream.normalize_ref(m.group(1))
+                                reason = pending.pop(ref, None)
+                                if reason is None:
+                                    continue
+                                # Bevar innrykk fra original-linjen
+                                indent = line[:len(line) - len(line.lstrip())]
+                                out.write(
+                                    indent
+                                    + b"<!-- ADVARSEL: Referert fil ble ikke "
+                                      b"funnet eller lot seg ikke lese: "
+                                    + ref.encode("utf-8", errors="replace")
+                                    + b" (aarsak: "
+                                    + reason.encode("utf-8", errors="replace")
+                                    + b") -->\n")
+                                n_here += 1
+                                break
+                        out.write(line)
+                out.commit = n_here > 0
+        except (OSError, MemoryError) as exc:
+            w(f"  Kunne ikke skrive annotert XML {xml_sti}: {_exc_text(exc)}",
+              "warn")
             continue
-
-        modified = False
-        # Bygg sett av refs som skal annoteres, og spor hvilke vi har annotert
-        refs_to_annotate = {(it["ref"], it["reason"]) for it in items}
-        already_done: set[tuple[str, str]] = set()
-
-        out_lines: list[bytes] = []
-        for line in xml_bytes.splitlines(keepends=True):
-            line_str = line.decode("utf-8", errors="replace")
-            for ref, reason in refs_to_annotate:
-                if (ref, reason) in already_done:
-                    continue
-                # Match attributtene file="ref" eller file='ref' nøyaktig
-                pattern = (f'file="{ref}"', f"file='{ref}'")
-                if any(p in line_str for p in pattern):
-                    # Bevar innrykk fra original-linjen
-                    indent = line[:len(line) - len(line.lstrip())]
-                    comment = (indent
-                               + b"<!-- ADVARSEL: Referert fil ble ikke "
-                                 b"funnet eller lot seg ikke lese: "
-                               + ref.encode("utf-8", errors="replace")
-                               + b" (aarsak: "
-                               + reason.encode("utf-8", errors="replace")
-                               + b") -->\n")
-                    out_lines.append(comment)
-                    modified = True
-                    already_done.add((ref, reason))
-                    n_annotated += 1
-                    break
-            out_lines.append(line)
-
-        if modified:
-            try:
-                write_bytes_atomic(xml_file, b"".join(out_lines))
-            except Exception as exc:
-                w(f"  Kunne ikke skrive annotert XML {xml_sti}: {exc}",
-                  "warn")
+        n_annotated += n_here
 
     return n_annotated
 
@@ -1997,7 +2497,8 @@ def _prepatch_external_refs(
         table_xml_map: dict[str, str],
         extract_dir: Path,
         ext_ref_map: dict[str, str],
-        w) -> None:
+        w,
+        stats: "dict | None" = None) -> None:
     """
     Erstatt eksterne file-stier med nye interne stier i tableX.xml-filene,
     FØR _convert_all kjøres.
@@ -2006,28 +2507,26 @@ def _prepatch_external_refs(
     file="content/schema1/table3/ext_lob/record.bin" slik at standard
     _patch_all_xml og _patch_line_with_digest håndterer resten via
     full-sti-logikken (starter med "content/").
+
+    Tabellfilene leses og skrives i biter (xml_stream.replace_file_refs) og
+    byttes inn i ett trinn. Bare file=-attributter endres.
     """
     for xml_sti in table_xml_map.values():
         xml_path = extract_dir / xml_sti
         if not xml_path.exists():
             continue
         try:
-            data = xml_path.read_bytes()
-        except Exception:
+            replaced = xml_stream.replace_file_refs(xml_path, ext_ref_map)
+        except (OSError, MemoryError) as exc:
+            w(f"  [FEIL] Pre-patch av eksterne referanser feilet for {xml_sti}: "
+              f"{_exc_text(exc)}", "feil")
+            _note_table_problem(
+                stats, xml_sti,
+                f"eksterne filreferanser ble ikke rettet ({_exc_text(exc)})")
             continue
-        changed = False
-        for orig, new in ext_ref_map.items():
-            old_b = orig.encode("utf-8")
-            new_b = new.encode("utf-8")
-            if old_b in data:
-                data    = data.replace(old_b, new_b)
-                changed = True
-                w(f"  Pre-patch ekstern ref: '{orig}' → '{new}' i {xml_sti}", "info")
-        if changed:
-            try:
-                write_bytes_atomic(xml_path, data)
-            except Exception as exc:
-                w(f"  Pre-patch skriving feilet for {xml_sti}: {exc}", "warn")
+        for orig in replaced:
+            w(f"  Pre-patch ekstern ref: '{orig}' → '{ext_ref_map[orig]}' "
+              f"i {xml_sti}", "info")
 
 
 # ── Hoved-operasjon ───────────────────────────────────────────────────────────
@@ -2220,6 +2719,9 @@ class BlobConvertOperation(BaseOperation):
         self._blob_progress = None
         self._resumed_refs: dict = {}
         _pipe_dir = getattr(ctx, "extracted_path", None)
+        # Urørte LOB-filer får ikke lengde/MD5 beregnet på nytt (se
+        # _UnchangedLobs). Settes når det er sikkert hvilke filer som er urørt.
+        self._unchanged_lobs = None
         if log_dir:
             _stem_r = ctx.siard_path.stem if ctx.siard_path else "blob"
             _resume_json = _resume_json_path(log_dir, _stem_r)
@@ -2234,7 +2736,19 @@ class BlobConvertOperation(BaseOperation):
                 Path(_pipe_dir),
                 {"standardize_bin_ext": _get_standardize_bin_ext(),
                  "dbptk_lob_names": bool(_dbptk_names_enabled())})
+            _bp_existed = _bp.path.exists()
             _n_prev = _bp.load()
+            # Når ble steget FØRST startet på denne utpakkede mappa? En fil
+            # endret før det er urørt av alle kjøringer av steget. Etter et
+            # avbrudd gjelder tidspunktet fra progresjonsfila; mangler det
+            # (eldre fil, eller fila kunne ikke brukes), regnes ingen filer
+            # som urørte og alt beregnes som før.
+            if not _bp_existed or _bp.other_folder:
+                _started_ns = _fs_clock_ns(_pipe_dir)   # ny mappe: steget starter nå
+            elif _bp.started_ns and not _bp.discarded_reason:
+                _started_ns = _bp.started_ns
+            else:
+                _started_ns = None
             if _n_prev:
                 _done_set = set(_bp.done)
                 self._resumed_refs = _bp.resumed_refs()
@@ -2246,6 +2760,10 @@ class BlobConvertOperation(BaseOperation):
             try:
                 _bp.open(append=bool(_n_prev))
                 self._blob_progress = _bp
+                if _started_ns:
+                    if not _n_prev:
+                        _bp.record_started(_started_ns)   # ny fil — tidspunktet følger med
+                    self._unchanged_lobs = _UnchangedLobs(_started_ns)
                 if csv_log is not None:
                     csv_log.on_write = _bp.record_done
             except Exception as exc:
@@ -2432,6 +2950,13 @@ class BlobConvertOperation(BaseOperation):
         for k, title in DETAIL_LISTS.items():
             for item in stats.get(k) or []:
                 w(f"    {title}: {item}", "info")
+        # Tabellfiler som ikke ble fullstendig behandlet — skal ikke kunne overses
+        _unchecked = stats.get("tables_unchecked") or []
+        if _unchecked:
+            w(f"    AVVIK: {len(_unchecked)} tabellfil(er) ble ikke fullstendig "
+              f"behandlet og må følges opp:", "feil")
+            for item in _unchecked:
+                w(f"      • {item}", "feil")
         # Filer som ikke ble konvertert — per årsak
         if err_log is not None:
             fs = err_log.summary()
@@ -2444,6 +2969,9 @@ class BlobConvertOperation(BaseOperation):
                     for key, n in fs["counts"].items():
                         if key not in _kept_keys:
                             w(f"    {fs['labels'][key]:<40} {_n(n)}", "warn")
+                    _ident = (fs.get("identical") or {}).get("text")
+                    if _ident:
+                        w(f"    Like filer: {_ident}", "warn")
                 if fs.get("kept_total"):
                     w(f"  Beholdt uendret etter regelen (ikke feil): "
                       f"{_n(fs['kept_total'])} fil(er)", "info")
@@ -2552,41 +3080,22 @@ class BlobConvertOperation(BaseOperation):
         target_version = get_target_siard_version()
         w(f"  Kilde SIARD: {src_version}  →  Mål SIARD: {target_version}", "info")
 
-        table_blobs:   dict = defaultdict(list)
-        table_xml_map: dict = {}
+        _scan_t0 = time.monotonic()
+        _scan_last = {"gui": _scan_t0, "log": _scan_t0}
 
-        content_dir = extract_dir / "content"
-        if content_dir.exists():
-            all_paths = list(content_dir.rglob("*"))
-            n_total   = len(all_paths)
-            for scan_i, fp in enumerate(all_paths, 1):
-                if not fp.is_file():
-                    continue
-                rel_parts  = fp.relative_to(extract_dir).parts
-                fname_lower = fp.name.lower()
-                arc_name   = str(fp.relative_to(extract_dir)).replace("\\", "/")
-                _c = len(rel_parts) >= 1 and rel_parts[0].lower() == "content"
-                # Standard SIARD: content/schemaX/tableX/...
-                _s = (_c and len(rel_parts) >= 4
-                      and schema_re.match(rel_parts[1])
-                      and table_re.match(rel_parts[2]))
-                # No-schema SIARD: content/tableX/...
-                _t = (_c and not _s and len(rel_parts) >= 3
-                      and table_re.match(rel_parts[1]))
-                if _s:
-                    table_key = f"{rel_parts[1]}/{rel_parts[2]}"
-                    if len(rel_parts) == 4 and fname_lower.endswith(".xml"):
-                        table_xml_map[table_key] = arc_name
-                    elif not fname_lower.endswith(".xml") and not fname_lower.endswith(".xsd"):
-                        table_blobs[table_key].append(arc_name)
-                elif _t:
-                    table_key = f"{rel_parts[1]}/{rel_parts[1]}"
-                    if len(rel_parts) == 3 and fname_lower.endswith(".xml"):
-                        table_xml_map[table_key] = arc_name
-                    elif not fname_lower.endswith(".xml") and not fname_lower.endswith(".xsd"):
-                        table_blobs[table_key].append(arc_name)
-                if scan_i % max(1, n_total // 20) == 0 or scan_i == n_total:
-                    progress("phase_progress", done=scan_i, total=n_total)
+        def _scan_tick(n_files: int) -> None:
+            # Antallet er ukjent til listingen er ferdig — vis hvor langt den er kommet
+            now = time.monotonic()
+            if now - _scan_last["gui"] >= 1.0:
+                _scan_last["gui"] = now
+                progress("phase_progress", done=0, total=0,
+                         text=f"Lister filer: {_fnum(n_files)} funnet")
+            if now - _scan_last["log"] >= 60:
+                _scan_last["log"] = now
+                w(f"    Lister filer: {_fnum(n_files)} funnet så langt "
+                  f"({int(now - _scan_t0) // 60} min) …", "info")
+
+        table_blobs, table_xml_map = _scan_content_tree(extract_dir, _scan_tick)
 
         all_blobs = [p for paths in table_blobs.values() for p in paths]
 
@@ -2594,11 +3103,12 @@ class BlobConvertOperation(BaseOperation):
         # (intern full-sti / DBPT-format, eller eksternt lagrede blobs)
         _xml_extra, _ext_ref_map, _missing_refs, _ref_fmt = _collect_external_blobs(
             table_xml_map, extract_dir, ctx.siard_path.parent,
-            all_blobs, table_blobs, w, siard_path=ctx.siard_path)
+            all_blobs, table_blobs, w, siard_path=ctx.siard_path, stats=stats)
         if _xml_extra:
             all_blobs.extend(_xml_extra)
         if _ext_ref_map:
-            _prepatch_external_refs(table_xml_map, extract_dir, _ext_ref_map, w)
+            _prepatch_external_refs(table_xml_map, extract_dir, _ext_ref_map, w,
+                                    stats=stats)
         # Rapporter og annoter manglende referanser
         if err_log is not None:
             err_log.attach_siard(extract_dir)
@@ -2627,28 +3137,26 @@ class BlobConvertOperation(BaseOperation):
             col_meta = _read_col_metadata(metadata_xml) if metadata_xml.exists() else {}
             lob_cols = {k: v["lob_cols"] for k, v in col_meta.items()}
 
-            # Proaktiv minne-advarsel for store tableX.xml
-            self._warn_oversized_xml(table_xml_map, extract_dir, w)
+            # Store tableX.xml leses i biter fra disk — si fra hvilke
+            self._log_streamed_tables(table_xml_map, extract_dir, w)
 
             for table_key, xml_sti in table_xml_map.items():
                 xml_file = extract_dir / xml_sti
                 if not xml_file.exists():
                     continue
                 try:
-                    xml_bytes = xml_file.read_bytes()
-                except MemoryError:
-                    w(f"  [MINNE] {xml_sti} ({_fmt_gb(xml_file.stat().st_size)}) "
-                      f"er for stor for tilgjengelig minne — hopper over "
-                      f"inline-ekstraksjon for denne tabellen. Eksterne LOB-er og "
-                      f"XML-patching behandles fortsatt (streaming). Anbefaling: "
-                      f"frigjør minne eller bruk maskin med mer RAM.", "feil")
-                    continue
+                    # None = fila leses i biter fra disk (stor, eller får ikke
+                    # plass i minnet) — tabellen hoppes ikke over
+                    xml_bytes = self._read_table_xml(xml_file, xml_sti, w)
                 except Exception as exc:
-                    w(f"  FEIL les {xml_sti}: {exc}", "feil")
+                    w(f"  FEIL les {xml_sti}: {_exc_text(exc)}", "feil")
+                    _note_table_problem(
+                        stats, xml_sti,
+                        f"inline-innhold ble ikke kontrollert ({_exc_text(exc)})")
                     continue
                 patched, new_files, n = self._extract_inline(
                     xml_bytes, xml_sti, table_key, stats, w, lob_cols=lob_cols,
-                    xml_path=xml_file, extract_dir=extract_dir)
+                    xml_path=xml_file, extract_dir=extract_dir, progress=progress)
                 if n > 0:
                     if patched is not None:
                         # DOM-vei: patchet XML i minne + LOB-bytes å skrive
@@ -2683,7 +3191,12 @@ class BlobConvertOperation(BaseOperation):
                 if not xml_file.exists():
                     continue
                 blob_list = table_blobs.get(table_key, [])
-                hints = _build_type_hints_from_xml(xml_file, blob_list)
+                if not blob_list:
+                    continue   # ingen LOB-filer i tabellen — ingenting å lese
+                hints = _build_type_hints_from_xml(
+                    xml_file, blob_list,
+                    tick=self._table_tick(progress, w, xml_file, xml_sti,
+                                          "leser filtype fra tabellen"))
                 if hints:
                     xml_type_hints.update(hints)
                 col_map = _build_lob_type_col_map(xml_file, blob_list)
@@ -2713,24 +3226,22 @@ class BlobConvertOperation(BaseOperation):
             if not xml_file_wpt.exists():
                 continue
             try:
-                xml_bytes_wpt = xml_file_wpt.read_bytes()
-            except MemoryError:
-                w(f"  [MINNE] {xml_sti_wpt} "
-                  f"({_fmt_gb(xml_file_wpt.stat().st_size)}) er for stor for "
-                  f"tilgjengelig minne — hopper over inline WPT/RTF for denne "
-                  f"tabellen. Anbefaling: frigjør minne eller bruk mer RAM.",
-                  "feil")
-                continue
-            except Exception:
-                continue
-            # Rask pre-sjekk: finnes inline RTF i fila? (bytes-søk, ingen parsing)
-            if b"\\u005crtf1" not in xml_bytes_wpt.lower():
+                # Rask pre-sjekk: finnes inline RTF i fila? Søkes i biter fra
+                # disk (ingen parsing, ingen kopi av fila i minnet)
+                if not xml_stream.contains_ci(xml_file_wpt, b"\\u005crtf1"):
+                    continue
+                xml_bytes_wpt = self._read_table_xml(xml_file_wpt, xml_sti_wpt, w)
+            except Exception as exc:
+                w(f"  FEIL les {xml_sti_wpt}: {_exc_text(exc)}", "feil")
+                _note_table_problem(
+                    stats, xml_sti_wpt,
+                    f"inline WPT/RTF ble ikke kontrollert ({_exc_text(exc)})")
                 continue
             w(f"  Fant inline WPT/RTF i {xml_sti_wpt} — ekstraherer ...", "info")
             patched_wpt, new_files_wpt, n_wpt = self._extract_inline(
                 xml_bytes_wpt, xml_sti_wpt, table_key_wpt, stats, w,
                 lob_cols=_wpt_lob_cols,  # faktiske lob_cols — korrekt lobFolder
-                xml_path=xml_file_wpt, extract_dir=extract_dir)
+                xml_path=xml_file_wpt, extract_dir=extract_dir, progress=progress)
             if n_wpt > 0:
                 if patched_wpt is not None:
                     xml_pre[xml_sti_wpt] = patched_wpt
@@ -2818,6 +3329,8 @@ class BlobConvertOperation(BaseOperation):
         stats["lob_columns_retyped"] = _lt["columns_retyped"]
         stats["lob_type_details"] = _lt["retype_details"]
         stats["lob_ref_repairs"] = _lt["repair_details"]
+        # Feiloversikten: rad, primærnøkkel og like filer (tabellfilene er nå oppdatert)
+        self._enrich_failures(err_log, extract_dir, w)
         progress("phase_done")
 
         w("  Pipeline-modus: repakking overlates til 'Pakk sammen SIARD'.", "info")
@@ -2971,6 +3484,10 @@ class BlobConvertOperation(BaseOperation):
                         progress("phase_progress",
                                  done=n_done, total=n_total)
                 w(f"  Utpakking fullfort: {_fnum(n_done)} filer", "info")
+                # Alt som nå ligger i mappa er som i SIARD-fila. Filer steget
+                # ikke skriver til etter dette, er urørt (se _UnchangedLobs).
+                _ns = _fs_clock_ns(extract_dir)
+                self._unchanged_lobs = _UnchangedLobs(_ns) if _ns else None
 
                 progress("phase_done")
 
@@ -3004,7 +3521,8 @@ class BlobConvertOperation(BaseOperation):
                             continue
                         # Les kun første 512 KB for rask sjekk
                         try:
-                            sample = xml_file.read_bytes()[:524288]
+                            with open(xml_file, "rb") as _sf:
+                                sample = _sf.read(524288)
                             sample_str = sample.decode("utf-8", errors="replace")
                         except Exception:
                             continue
@@ -3044,30 +3562,26 @@ class BlobConvertOperation(BaseOperation):
 
                     inline_new: dict[str, bytes] = {}
                     xml_pre:    dict[str, bytes]  = {}
-                    # Proaktiv minne-advarsel for store tableX.xml
-                    self._warn_oversized_xml(table_xml_map, extract_dir, w)
+                    # Store tableX.xml leses i biter fra disk — si fra hvilke
+                    self._log_streamed_tables(table_xml_map, extract_dir, w)
                     for table_key, xml_sti in table_xml_map.items():
                         xml_file = extract_dir / xml_sti
                         if not xml_file.exists():
                             continue
                         try:
-                            xml_bytes = xml_file.read_bytes()
-                        except MemoryError:
-                            w(f"  [MINNE] {xml_sti} "
-                              f"({_fmt_gb(xml_file.stat().st_size)}) er for stor "
-                              f"for tilgjengelig minne — hopper over inline for "
-                              f"denne tabellen. Eksterne LOB-er og XML-patching "
-                              f"behandles fortsatt (streaming). Anbefaling: "
-                              f"frigjør minne eller bruk maskin med mer RAM.",
-                              "feil")
-                            continue
+                            # None = fila leses i biter fra disk
+                            xml_bytes = self._read_table_xml(xml_file, xml_sti, w)
                         except Exception as exc:
-                            w(f"  FEIL les {xml_sti}: {exc}", "feil")
+                            w(f"  FEIL les {xml_sti}: {_exc_text(exc)}", "feil")
+                            _note_table_problem(
+                                stats, xml_sti,
+                                f"inline-innhold ble ikke kontrollert "
+                                f"({_exc_text(exc)})")
                             continue
                         patched, new_files, n = self._extract_inline(
                             xml_bytes, xml_sti, table_key, stats, w,
                             lob_cols=lob_cols, xml_path=xml_file,
-                            extract_dir=extract_dir)
+                            extract_dir=extract_dir, progress=progress)
                         if n > 0:
                             if patched is not None:
                                 xml_pre[xml_sti]  = patched
@@ -3093,7 +3607,12 @@ class BlobConvertOperation(BaseOperation):
                     if not xml_file.exists():
                         continue
                     blob_list = table_blobs.get(table_key, [])
-                    hints = _build_type_hints_from_xml(xml_file, blob_list)
+                    if not blob_list:
+                        continue   # ingen LOB-filer i tabellen — ingenting å lese
+                    hints = _build_type_hints_from_xml(
+                        xml_file, blob_list,
+                        tick=self._table_tick(progress, w, xml_file, xml_sti,
+                                              "leser filtype fra tabellen"))
                     if hints:
                         xml_type_hints.update(hints)
                         w(f"  {table_key}: {len(hints)} filtype-hint fra XML", "info")
@@ -3106,11 +3625,12 @@ class BlobConvertOperation(BaseOperation):
                 # (intern full-sti / DBPT-format, eller eksternt lagrede blobs)
                 _xml_extra, _ext_ref_map, _missing_refs, _ref_fmt = _collect_external_blobs(
                     table_xml_map, extract_dir, src_path.parent,
-                    all_blobs, table_blobs, w, siard_path=src_path)
+                    all_blobs, table_blobs, w, siard_path=src_path, stats=stats)
                 if _xml_extra:
                     all_blobs.extend(_xml_extra)
                 if _ext_ref_map:
-                    _prepatch_external_refs(table_xml_map, extract_dir, _ext_ref_map, w)
+                    _prepatch_external_refs(table_xml_map, extract_dir, _ext_ref_map, w,
+                                            stats=stats)
                 # Rapporter og annoter manglende referanser
                 if err_log is not None:
                     err_log.attach_siard(extract_dir)
@@ -3163,6 +3683,8 @@ class BlobConvertOperation(BaseOperation):
                 stats["lob_columns_retyped"] = _lt["columns_retyped"]
                 stats["lob_type_details"] = _lt["retype_details"]
                 stats["lob_ref_repairs"] = _lt["repair_details"]
+                # Feiloversikten: rad, primærnøkkel og like filer
+                self._enrich_failures(err_log, extract_dir, w)
                 progress("phase_done")
 
                 # ── Fase 5: Pakk ny SIARD ─────────────────────────────────────
@@ -3268,7 +3790,10 @@ class BlobConvertOperation(BaseOperation):
         # extract_dir. Dette unngår at Siegfried bruker tid på tableX.xml,
         # tableX.xsd og header/metadata.* som vi uansett aldri identifiserer.
         _id = get_identifier()
-        _blob_paths = [extract_dir / z for z in all_blobs]
+        # Tekststier, ikke Path-objekter: lista lever gjennom hele steget, og et
+        # Path-objekt per fil kostet 0,6–0,8 KB (flere GB ved millioner av
+        # filer). Stien dannes av pathlib som før — bare teksten beholdes.
+        _blob_paths = [str(extract_dir / z) for z in all_blobs]
         _backend = getattr(_id, "name", "magic")
 
         if _backend == "siegfried" and _blob_paths:
@@ -3324,6 +3849,7 @@ class BlobConvertOperation(BaseOperation):
                 _id.pre_scan(extract_dir, files=_blob_paths)
             except Exception:
                 pass
+        del _blob_paths                 # brukes ikke mer — frigjør lista før deteksjonen
 
         _utf8_bin_count: list[int] = [0]   # trådsikker teller via GIL-beskyttet int
         _utf8_bin_lock  = threading.Lock()
@@ -3351,6 +3877,9 @@ class BlobConvertOperation(BaseOperation):
         from siard_workflow.core.file_integrity import (
             check_structure as _check_structure, CHECKED_FORMATS as _CHECKED_FORMATS)
         _damaged: dict[str, str] = {}
+        # Skadede Office-pakker (DOCX/XLSX/PPTX): {zip_sti: funn} — se core/lob_damage.py
+        from siard_workflow.core.lob_damage import ooxml_damage as _ooxml_damage
+        _ooxml_damaged: dict[str, dict] = {}
         # PDF/A-filer laget av LibreOffice i denne kjøringen (Ghostscript-
         # etterbehandling, Steg B5)
         _produced_pdfs: list[Path] = []
@@ -3377,6 +3906,17 @@ class BlobConvertOperation(BaseOperation):
             if ext == "pdf" and _is_signed_pdf(extract_dir / zip_sti):
                 with _signed_lock:
                     _signed_pdfs.add(zip_sti)
+            if ext == "zip" and not enc:
+                # En skadet Office-pakke (DOCX/XLSX/PPTX) gjenkjennes bare
+                # som zip. Den skal meldes som et skadet dokument — ikke
+                # sendes til arkivutpakkingen, som bare kan si at «arkivet
+                # kunne ikke pakkes ut».
+                dmg = _ooxml_damage(extract_dir / zip_sti)
+                if dmg:
+                    with _damaged_lock:
+                        _damaged[zip_sti] = dmg["reason"]
+                        _ooxml_damaged[zip_sti] = dmg
+                    return zip_sti, (dmg["ext"] or "zip", dmg["mime"], False)
             if not enc and ext in _CHECKED_FORMATS:
                 reason = _check_structure(extract_dir / zip_sti, ext)
                 if reason:
@@ -3392,6 +3932,13 @@ class BlobConvertOperation(BaseOperation):
                         # Formatet kom fra typekolonnen, ikke fra innholdet
                         reason = (f"Typekolonnen sier {ext.upper()}, men innholdet er "
                                   f"ikke et gyldig {ext.upper()}-dokument ({reason})")
+                    else:
+                        # Skadet Office-pakke: si hva som er galt med den
+                        dmg = _ooxml_damage(extract_dir / zip_sti)
+                        if dmg:
+                            reason = dmg["reason"]
+                            with _damaged_lock:
+                                _ooxml_damaged[zip_sti] = dmg
                     with _damaged_lock:
                         _damaged[zip_sti] = reason
             return res
@@ -3761,6 +4308,18 @@ class BlobConvertOperation(BaseOperation):
         # Last live versjon av upgrade-mappingen
         _upgrade_live = _get_lo_upgrade()
 
+        if _ooxml_damaged:
+            # Finnes en uskadd utgave i samme kolonne? Må sjekkes nå — etter
+            # konverteringen er den blitt en PDF.
+            self._note_intact_originals(_ooxml_damaged, extract_dir, err_log, w)
+
+        # Samme skade på mange filer (kopier av samme dokument): én linje i
+        # loggen med antall, ikke én per fil
+        _dmg_count: dict[str, int] = {}
+        for _r in _damaged.values():
+            _dmg_count[_r] = _dmg_count.get(_r, 0) + 1
+        _dmg_logged: set = set()
+
         w(f"  Sorterer {_fnum(n_total)} filer etter behandling …".replace(",", " "), "info")
         _sort_t0 = _sort_log_t = _time.monotonic()
         for idx, zip_sti in enumerate(all_blobs):
@@ -3812,8 +4371,15 @@ class BlobConvertOperation(BaseOperation):
             # Skadet kontorfil (strukturkontroll ved identifisering): beholdes
             if zip_sti in _damaged:
                 to_rename_only.append((idx, zip_sti, ext, mime))
-                w(f"  {PurePosixPath(zip_sti).name}: {_damaged[zip_sti]} — beholdes "
-                  f"uten konvertering", "warn")
+                _r = _damaged[zip_sti]
+                if _dmg_count.get(_r, 1) <= 3:
+                    w(f"  {PurePosixPath(zip_sti).name}: {_r} — beholdes "
+                      f"uten konvertering", "warn")
+                elif _r not in _dmg_logged:
+                    _dmg_logged.add(_r)
+                    w(f"  {_fnum(_dmg_count[_r])} filer (f.eks. {PurePosixPath(zip_sti).name}): "
+                      f"{_r} — beholdes uten konvertering. Filene står i feiloversikten.",
+                      "warn")
                 if err_log:
                     err_log.write(zip_sti, ext, _damaged[zip_sti] + " — original beholdt",
                                   "skadet")
@@ -4022,108 +4588,138 @@ class BlobConvertOperation(BaseOperation):
         rename_ext_counts: dict[str, int] = {}   # teller per detektert ext
         _standardize_bin = _get_standardize_bin_ext()
         _rn_t0 = _rn_log_t = _time.monotonic()   # loggmelding hvert 30. s (store uttrekk)
-        for i, (idx, zip_sti, ext, mime) in enumerate(to_rename_only):
-            if stop_ev.is_set():
-                break
-            src_file      = extract_dir / zip_sti
-            fra_sz        = src_file.stat().st_size if src_file.exists() else 0
-            src_ext       = PurePosixPath(zip_sti).suffix.lstrip(".").lower()
-            orig_basename = PurePosixPath(zip_sti).name
+        # Hver fil trenger størrelsen (og iblant et navnebytte) fra
+        # filsystemet. Én og én fil i én tråd ga ca. 450 filer i sekundet —
+        # 54 minutter for 1,46 mill. filer som ikke skulle endres. Kallene
+        # gjøres derfor i tråder, en bunke om gangen; alt annet (telling,
+        # CSV-logg, konverteringsregister) skjer i samme rekkefølge som før.
+        _n_keep = len(to_rename_only)
+        _unchanged = getattr(self, "_unchanged_lobs", None)
+        _ex_str = str(extract_dir)
+        _keep_workers = max(2, min(16, 2 * max_w))
+        _keep_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=_keep_workers, thread_name_prefix="keep")
+        try:
+            for _b0 in range(0, _n_keep, _KEEP_BATCH):
+                if stop_ev.is_set():
+                    break
+                _plans = []
+                _jobs = []
+                for idx, zip_sti, ext, mime in to_rename_only[_b0:_b0 + _KEEP_BATCH]:
+                    src_ext       = PurePosixPath(zip_sti).suffix.lstrip(".").lower()
+                    orig_basename = PurePosixPath(zip_sti).name
 
-            # Sann innholdstype fra identifiseringen — brukes til telling og
-            # rapport uavhengig av hvilken filendelse resultatfila får. Slik
-            # telles f.eks. XML-innhold i en .txt-fil som «xml» i sammendraget,
-            # mens selve fila beholder .txt-endelsen.
-            content_ext = ext
+                    # Sann innholdstype fra identifiseringen — brukes til telling og
+                    # rapport uavhengig av hvilken filendelse resultatfila får. Slik
+                    # telles f.eks. XML-innhold i en .txt-fil som «xml» i sammendraget,
+                    # mens selve fila beholder .txt-endelsen.
+                    content_ext = ext
 
-            _was_unpacked = zip_sti in _unpacked_blobs
+                    _was_unpacked = zip_sti in _unpacked_blobs
 
-            # Markup-innhold (xml/html) i en .txt-fil skal IKKE omdøpes til
-            # .xml/.html — behold .txt-endelsen. (Dekker tilfellet der
-            # "Standardiser .bin" er AV; med den PÅ håndteres det også nedenfor.)
-            if content_ext in ("xml", "html", "htm") and src_ext == "txt" \
-                    and not _was_unpacked:
-                ext = "txt"
+                    # Markup-innhold (xml/html) i en .txt-fil skal IKKE omdøpes til
+                    # .xml/.html — behold .txt-endelsen. (Dekker tilfellet der
+                    # "Standardiser .bin" er AV; med den PÅ håndteres det også nedenfor.)
+                    if content_ext in ("xml", "html", "htm") and src_ext == "txt" \
+                            and not _was_unpacked:
+                        ext = "txt"
 
-            # Med "Standardiser .bin"-valg PÅ: LOB-filer beholder ALLTID sin
-            # opprinnelige endelse — .bin forblir .bin selv om innholdet er
-            # detektert som .txt, og .txt forblir .txt selv om detektert som
-            # noe annet. Kun originale .txt-filer skal hete .txt i resultatet.
-            #
-            # UNNTAK: filer som ble pakket ut fra en komprimert container under
-            # deteksjon (zip/gz/bz2/base64/hex). Da er det opprinnelige binær-
-            # formatet borte, og det reelle innholdet (f.eks. XML) skal eksponeres
-            # med riktig filendelse slik at formatet kan detekteres som det det er.
-            if _standardize_bin and src_ext in ("bin", "txt") and not _was_unpacked:
-                ext = src_ext
+                    # Med "Standardiser .bin"-valg PÅ: LOB-filer beholder ALLTID sin
+                    # opprinnelige endelse — .bin forblir .bin selv om innholdet er
+                    # detektert som .txt, og .txt forblir .txt selv om detektert som
+                    # noe annet. Kun originale .txt-filer skal hete .txt i resultatet.
+                    #
+                    # UNNTAK: filer som ble pakket ut fra en komprimert container under
+                    # deteksjon (zip/gz/bz2/base64/hex). Da er det opprinnelige binær-
+                    # formatet borte, og det reelle innholdet (f.eks. XML) skal eksponeres
+                    # med riktig filendelse slik at formatet kan detekteres som det det er.
+                    if _standardize_bin and src_ext in ("bin", "txt") and not _was_unpacked:
+                        ext = src_ext
 
-            if _standardize_bin and src_ext not in ("bin", "txt") and not _was_unpacked:
-                # Standardiser til .bin — bruk rotstamme (alt før første punktum)
-                # for å håndtere multi-extension filnavn korrekt (f.eks. rec1.txt.rtf.pdf)
-                root_stem = orig_basename.split('.')[0]
-                new_sti   = str(PurePosixPath(zip_sti).parent / f"{root_stem}.bin")
-                new_path  = extract_dir / new_sti
-                old_path  = extract_dir / zip_sti
-                if old_path.exists() and new_sti != zip_sti:
-                    try:
-                        old_path.rename(new_path)
-                    except Exception:
-                        pass
-                result_ext = "bin"
-                if conversion_registry is not None and creg_lock is not None:
-                    comment = (f"Filinnhold : {content_ext} - "
-                               f"Filendelse endret fra .{src_ext} til .bin")
-                    with creg_lock:
-                        conversion_registry[orig_basename] = (new_path, comment)
-            else:
-                self._rename_file(extract_dir, zip_sti, ext)
-                stem       = PurePosixPath(zip_sti).stem
-                new_sti    = str(PurePosixPath(zip_sti).parent / f"{stem}.{ext}")
-                result_ext = ext
+                    if _standardize_bin and src_ext not in ("bin", "txt") and not _was_unpacked:
+                        # Standardiser til .bin — bruk rotstamme (alt før første punktum)
+                        # for å håndtere multi-extension filnavn korrekt (f.eks. rec1.txt.rtf.pdf)
+                        root_stem  = orig_basename.split('.')[0]
+                        new_sti    = str(PurePosixPath(zip_sti).parent / f"{root_stem}.bin")
+                        result_ext = "bin"
+                        _to_bin    = True
+                    else:
+                        stem       = PurePosixPath(zip_sti).stem
+                        new_sti    = str(PurePosixPath(zip_sti).parent / f"{stem}.{ext}")
+                        result_ext = ext
+                        _to_bin    = False
 
-            with lock:
-                stats["kept"] += 1
-            # Tell etter INNHOLDSTYPE (xml/html/pdf …), ikke filendelsen, slik at
-            # sammendraget gjenspeiler hva filene faktisk er.
-            rename_ext_counts[content_ext] = rename_ext_counts.get(content_ext, 0) + 1
+                    _plans.append((idx, zip_sti, ext, src_ext, orig_basename,
+                                   content_ext, new_sti, result_ext, _to_bin))
+                    _jobs.append((
+                        _ex_str + os.sep + zip_sti.replace("/", os.sep),
+                        None if new_sti == zip_sti
+                        else _ex_str + os.sep + new_sti.replace("/", os.sep)))
 
-            # Etter rename: finn ny filsti
-            new_file = extract_dir / new_sti
-            if content_ext == "pdf":
-                _system_pdfs.append(new_file)      # Ghostscript-etterbehandling (B5)
-            til_sz   = new_file.stat().st_size if new_file.exists() else fra_sz
+                # Filsystemdelen for hele bunken, parallelt — svarene i samme rekkefølge
+                _sizes = _keep_or_rename_batch(_jobs, _keep_pool, _keep_workers,
+                                               full=True)
 
-            if csv_log:
-                if result_ext == "bin" and src_ext != "bin":
-                    kommentar = f"Detektert som {content_ext} - standardisert til .bin"
-                elif content_ext != result_ext:
-                    # Innhold identifisert som noe annet enn filendelsen (f.eks.
-                    # XML i .txt): behold endelsen, men rapporter innholdstypen.
-                    kommentar = (f"Filinnhold: {content_ext} - "
-                                 f".{result_ext}-endelse beholdt")
-                elif ext == src_ext:
-                    kommentar = "Beholdt originalformat"
-                elif content_ext == "pdf":
-                    kommentar = "Allerede PDF - ingen konvertering"
-                elif src_ext in ("bin", ""):
-                    kommentar = f"Detektert som {content_ext} - endret filendelse"
-                else:
-                    kommentar = f"Detektert som {content_ext}"
-                csv_log.write(
-                    zip_sti, fra_sz, src_ext,
-                    new_sti, til_sz, result_ext,
-                    kommentar)
+                for _j, (_plan, (fra_sz, til_sz, _mtime)) in enumerate(zip(_plans, _sizes)):
+                    (idx, zip_sti, ext, src_ext, orig_basename,
+                     content_ext, new_sti, result_ext, _to_bin) = _plan
+                    i = _b0 + _j
+                    # Sist endret før steget startet, og ikke skrevet om under
+                    # deteksjonen: fila er urørt, og lengde/MD5 i tableX.xml
+                    # stemmer fortsatt. (Filer deteksjonen pakket ut eller
+                    # dekodet har fått ny endringstid og faller utenfor.)
+                    if _unchanged is not None and zip_sti not in _unpacked_blobs:
+                        _unchanged.add(_jobs[_j][1] or _jobs[_j][0], _mtime)
+                    if _to_bin and conversion_registry is not None and creg_lock is not None:
+                        comment = (f"Filinnhold : {content_ext} - "
+                                   f"Filendelse endret fra .{src_ext} til .bin")
+                        with creg_lock:
+                            conversion_registry[orig_basename] = (
+                                extract_dir / new_sti, comment)
 
-            if (i + 1) % REPORT_INTERVAL == 0 or i == len(to_rename_only) - 1:
-                with lock:
-                    s = dict(stats)
-                progress("stats_update", stats=s, done=idx + 1)
-                _rn_now = _time.monotonic()
-                if _rn_now - _rn_log_t >= 30 or i == len(to_rename_only) - 1:
-                    _rn_log_t = _rn_now
-                    _pct = 100.0 * (i + 1) / len(to_rename_only)
-                    w(f"  Beholdes/omdøpes: {_num(i + 1)}/{_num(len(to_rename_only))} filer "
-                      f"({_pct:.0f} %{_eta_text(_rn_t0, _rn_now, _pct)})", "info")
+                    with lock:
+                        stats["kept"] += 1
+                    # Tell etter INNHOLDSTYPE (xml/html/pdf …), ikke filendelsen, slik at
+                    # sammendraget gjenspeiler hva filene faktisk er.
+                    rename_ext_counts[content_ext] = rename_ext_counts.get(content_ext, 0) + 1
+
+                    if content_ext == "pdf":
+                        # Ghostscript-etterbehandling (B5)
+                        _system_pdfs.append(extract_dir / new_sti)
+
+                    if csv_log:
+                        if result_ext == "bin" and src_ext != "bin":
+                            kommentar = f"Detektert som {content_ext} - standardisert til .bin"
+                        elif content_ext != result_ext:
+                            # Innhold identifisert som noe annet enn filendelsen (f.eks.
+                            # XML i .txt): behold endelsen, men rapporter innholdstypen.
+                            kommentar = (f"Filinnhold: {content_ext} - "
+                                         f".{result_ext}-endelse beholdt")
+                        elif ext == src_ext:
+                            kommentar = "Beholdt originalformat"
+                        elif content_ext == "pdf":
+                            kommentar = "Allerede PDF - ingen konvertering"
+                        elif src_ext in ("bin", ""):
+                            kommentar = f"Detektert som {content_ext} - endret filendelse"
+                        else:
+                            kommentar = f"Detektert som {content_ext}"
+                        csv_log.write(
+                            zip_sti, fra_sz, src_ext,
+                            new_sti, til_sz, result_ext,
+                            kommentar)
+
+                    if (i + 1) % REPORT_INTERVAL == 0 or i == _n_keep - 1:
+                        with lock:
+                            s = dict(stats)
+                        progress("stats_update", stats=s, done=idx + 1)
+                        _rn_now = _time.monotonic()
+                        if _rn_now - _rn_log_t >= 30 or i == _n_keep - 1:
+                            _rn_log_t = _rn_now
+                            _pct = 100.0 * (i + 1) / _n_keep
+                            w(f"  Beholdes/omdøpes: {_num(i + 1)}/{_num(_n_keep)} filer "
+                              f"({_pct:.0f} %{_eta_text(_rn_t0, _rn_now, _pct)})", "info")
+        finally:
+            _keep_pool.shutdown(wait=True)
 
         # Advarsel for arkivformater som beholdes ubehandlet
         _ARCHIVE_WARN = {"7z", "rar"}
@@ -5251,6 +5847,13 @@ class BlobConvertOperation(BaseOperation):
                     w(f"    Ghostscript: {_fnum(k)}/{_fnum(n)} filer", "info")
             done += PP.run_many(rest, work_root / "alle", gs, workers, timeout, stop_ev, _prog,
                                 default_part=default_part, lossless=lossless)
+            # Filene som byttes ut er ikke lenger urørt (også systemets egne
+            # PDF-er, som ellers ville beholdt gammel lengde/MD5 i tableX.xml)
+            _unchanged = getattr(self, "_unchanged_lobs", None)
+            if _unchanged is not None:
+                for r in done:
+                    if r.ok:
+                        _unchanged.touch(r.item.path)
             n, before, after = PP.apply(done)
             skipped: dict = {}
             for r in done:
@@ -5721,7 +6324,10 @@ class BlobConvertOperation(BaseOperation):
             # Pakk ut
             inner_files = _unpack_archive(blob_path, work_dir)
             if not inner_files:
-                w(f"    Kunne ikke pakke ut — beholdes som {arc_ext}", "warn")
+                # Filnavnet står på linja: arkivene behandles parallelt, så
+                # «Arkiv [n/N]»-linja over hører ikke nødvendigvis til denne
+                w(f"    {PurePosixPath(zip_sti).name}: kunne ikke pakkes ut — "
+                  f"beholdes som {arc_ext}", "warn")
                 if err_log:
                     err_log.write(zip_sti, arc_ext, "Arkivet kunne ikke pakkes ut (skadet, "
                                   "ufullstendig eller ukjent arkivformat) — beholdt", "skadet")
@@ -6151,8 +6757,56 @@ class BlobConvertOperation(BaseOperation):
               "kun basename (file=\"record5.bin\") og kan ha problemer "
               "med uvanlige format.", "warn")
 
+    def _note_intact_originals(self, damaged: dict, extract_dir: Path, err_log, w) -> None:
+        """
+        For skadede Office-pakker: finn en hel fil i samme mappe som har
+        lengden den skadede selv oppgir og de samme delene (navn og
+        kontrollsum). Funnet står i feiloversikten, med raden — da kan
+        den som eier kildesystemet se hva dokumentet er laget av.
+        Ingen filer endres.
+        """
+        from siard_workflow.core import lob_damage
+        by_dir: dict = {}
+        for zip_sti, dmg in damaged.items():
+            if dmg.get("expected"):
+                by_dir.setdefault(str(PurePosixPath(zip_sti).parent), []).append(zip_sti)
+        if not by_dir:
+            return
+        n_found = 0
+        for parent, stis in by_dir.items():
+            folder = extract_dir / parent
+            sizes = lob_damage.files_with_sizes(
+                folder, {damaged[s]["expected"] for s in stis})
+            skip = {PurePosixPath(s).name for s in damaged}
+            memo: dict = {}
+            for sti in stis:
+                dmg = damaged[sti]
+                key = (dmg["expected"], tuple(sorted(dmg["entries"].items())))
+                if key not in memo:
+                    memo[key] = lob_damage.find_intact_original(
+                        dmg, folder, sizes.get(dmg["expected"], []), skip)
+                if memo[key]:
+                    n_found += 1
+                    if err_log is not None and hasattr(err_log, "set_related"):
+                        err_log.set_related(sti, f"{parent}/{memo[key]}")
+        w(f"  Skadede Office-dokumenter: {_fnum(len(damaged))}"
+          + (f" — for {_fnum(n_found)} finnes en uskadd fil med riktig lengde i samme "
+             f"kolonne (står i feiloversikten)" if n_found else ""), "warn")
+
+    def _enrich_failures(self, err_log, extract_dir: Path, w) -> None:
+        """Rad, primærnøkkel og like filer i feiloversikten (se ConversionErrorLogger.enrich)."""
+        if err_log is None or not hasattr(err_log, "enrich") or not err_log.count:
+            return
+        try:
+            err_log.enrich(extract_dir, w)
+        except Exception as exc:
+            w(f"  Feiloversikt: rad og like filer kunne ikke slås opp ({exc})", "warn")
+
     def _remember_digest(self, path) -> None:
         """Registrer lengde/MD5 for en konvertert fil (brukes av XML-oppdateringen)."""
+        unchanged = getattr(self, "_unchanged_lobs", None)
+        if unchanged is not None:
+            unchanged.touch(path)          # skrevet av steget — ikke urørt
         cache = getattr(self, "_digest_cache", None)
         if cache is not None:
             cache.remember(path)
@@ -6174,24 +6828,54 @@ class BlobConvertOperation(BaseOperation):
     # ── Inline NBLOB/NCLOB ───────────────────────────────────────────────────
 
     @staticmethod
-    def _has_inline_candidates(xml_bytes: bytes, lob_col_map: dict) -> bool:
+    def _has_inline_candidates(xml_source: "bytes | Path", lob_col_map: dict,
+                               tick=None) -> bool:
         """
         Rask, minne-trygg strøm-skann (iterparse) som avgjør om tableX.xml
         inneholder inline LOB-innhold som må ekstraheres. Rader frigjøres
         fortløpende (root.clear()) slik at minnebruken er bundet til én rad —
         i motsetning til full DOM-parsing som skalerer med hele filstørrelsen.
 
+        `xml_source` er enten filinnholdet (bytes) eller stien til fila. Med
+        sti leses fila rett fra disk, så en tabellfil på mange GB kan sjekkes
+        uten å være i minnet.
+
         Returnerer True hvis det finnes minst én inline-kandidat (LOB-celle med
         tekstinnhold og uten file=-referanse), ellers False. Ved tvil/feil under
-        skanningen returneres True slik at den ordinære DOM-veien får avgjøre.
+        skanningen returneres True slik at ekstraksjonen får avgjøre.
+
+        `tick(posisjon_i_fila)` kalles jevnlig, så en sjekk som tar minutter
+        kan vise fremdrift.
         """
+        # Grovsortering med bytesøk først. XML-parseren under går gjennom
+        # hvert element i Python (ca. 4 MB/s på tabeller med mange små
+        # celler — 37 minutter for en tabellfil på 8,6 GB), bytesøket leser
+        # i diskens fart. De fleste tabeller har ingenting å hente, og da er
+        # svaret klart uten parsing.
         try:
-            context = ET.iterparse(io.BytesIO(xml_bytes), events=("start", "end"))
+            if not _may_have_inline(xml_source, lob_col_map, tick):
+                return False
+        except (OSError, MemoryError):
+            pass   # la den nøyaktige sjekken under avgjøre (og melde feil)
+
+        # Fila åpnes og lukkes her — iterparse lukker den ikke når skanningen
+        # stopper ved første funn, og Windows nekter å bytte ut en åpen fil
+        src = None
+        root = None
+        try:
+            if isinstance(xml_source, (bytes, bytearray, memoryview)):
+                src = io.BytesIO(xml_source)
+            else:
+                src = open(xml_source, "rb")
+            context = ET.iterparse(src, events=("start", "end"))
             _event, root = next(context)   # <table>-start
         except (ET.ParseError, StopIteration, MemoryError, Exception):
-            return True   # kan ikke strøm-skanne — la DOM-veien håndtere det
+            if src is not None:
+                src.close()
+            return True   # kan ikke strøm-skanne — la ekstraksjonen håndtere det
 
         found = False
+        n_rows = 0
         try:
             for event, elem in context:
                 if event != "end":
@@ -6216,50 +6900,99 @@ class BlobConvertOperation(BaseOperation):
                         break
                     if tl == "row":
                         root.clear()   # frigi ferdigbehandlede rader
+                        n_rows += 1
+                        if tick is not None and not n_rows & 1023:
+                            tick(src.tell())
         except MemoryError:
-            return True   # la DOM-veien rapportere/håndtere
+            return True   # la ekstraksjonen rapportere/håndtere
+        except ET.ParseError:
+            return True   # ugyldig XML lenger ut i fila — meldes av ekstraksjonen
         finally:
             try:
                 root.clear()
             except Exception:
                 pass
+            src.close()
         return found
 
-    def _warn_oversized_xml(self, table_xml_map: dict, extract_dir: Path, w) -> None:
+    def _read_table_xml(self, xml_file: Path, xml_sti: str, w) -> "bytes | None":
         """
-        Advar operatøren PROAKTIVT hvis en tableX.xml er stor i forhold til
-        tilgjengelig minne. Inline-fasen leser hele fila i minnet (1×), så filer
-        nær/over ledig RAM kan feile — dette gir en tydelig, handlingsrettet
-        melding i stedet for en brå MemoryError midt i kjøringen.
+        Innholdet i en tableX.xml når den er liten nok til å behandles i
+        minnet, ellers None — da leser _extract_inline fila i biter fra disk.
+
+        None gis for filer over streaming-terskelen, og for mindre filer som
+        likevel ikke får plass i minnet akkurat nå. Tabellen hoppes aldri over
+        av minnegrunner. Andre lesefeil (OSError) går videre til kalleren.
         """
-        avail = _available_memory_bytes()
-        if not avail:
-            return   # kunne ikke fastslå ledig minne — ingen advarsel
-        limit = int(avail * 0.7)   # flagg filer som bruker > 70 % av ledig RAM
+        if xml_file.stat().st_size >= self._STREAM_INLINE_THRESHOLD:
+            return None
+        try:
+            return xml_file.read_bytes()
+        except MemoryError:
+            w(f"    {xml_sti} ({_fmt_gb(xml_file.stat().st_size)}) får ikke plass "
+              f"i ledig minne — leses i biter fra disk i stedet", "info")
+            return None
+
+    @staticmethod
+    def _stream_tick(progress, w, xml_sti: str, size: int, what: str):
+        """
+        Fremdrift for en tabellfil som leses i biter: fremdriftslinja oppdateres
+        hvert sekund, og loggen får en linje i minuttet. Uten dette står
+        programmet stille i flere minutter per GB.
+        """
+        if progress is None or size <= 0:
+            return None
+        name = PurePosixPath(xml_sti).name
+        t0 = time.monotonic()
+        last = {"gui": 0.0, "log": t0}
+
+        def tick(pos: int) -> None:
+            now = time.monotonic()
+            pos = max(0, min(int(pos), size))
+            pct = int(pos * 100 / size)
+            if now - last["gui"] >= 1.0:
+                last["gui"] = now
+                progress("phase_progress", done=pos, total=size,
+                         text=f"{name} ({_fmt_gb(size)}): {what} — {pct} %")
+            if now - last["log"] >= 60:
+                last["log"] = now
+                w(f"    {xml_sti}: {what} — {pct} % lest "
+                  f"({int(now - t0) // 60} min) …", "info")
+        return tick
+
+    @classmethod
+    def _table_tick(cls, progress, w, xml_file: Path, xml_sti: str, what: str):
+        """_stream_tick for en tabellfil på disk (None når størrelsen er ukjent)."""
+        try:
+            size = Path(xml_file).stat().st_size
+        except OSError:
+            return None
+        return cls._stream_tick(progress, w, xml_sti, size, what)
+
+    def _log_streamed_tables(self, table_xml_map: dict, extract_dir: Path, w) -> None:
+        """
+        Si fra om tabellfilene som er så store at de leses i biter fra disk.
+        De behandles fullt ut, med fast minnebruk — men hver av dem leses
+        gjennom flere ganger, og det tar tid.
+        """
         big: list[tuple[str, int]] = []
         for _tk, xml_sti in table_xml_map.items():
             try:
                 sz = (extract_dir / xml_sti).stat().st_size
             except OSError:
                 continue
-            if sz > limit:
+            if sz >= self._STREAM_INLINE_THRESHOLD:
                 big.append((xml_sti, sz))
         if not big:
             return
         big.sort(key=lambda x: -x[1])
-        w("", "warn")
-        w("  ╔════ ADVARSEL: STOR XML-FIL vs TILGJENGELIG MINNE ════", "warn")
-        w(f"  ║  Tilgjengelig minne: {_fmt_gb(avail)}", "warn")
+        w(f"  {len(big)} stor(e) tabellfil(er) på til sammen "
+          f"{_fmt_gb(sum(sz for _s, sz in big))} leses i biter fra disk "
+          f"(fast minnebruk uansett størrelse):", "info")
         for xml_sti, sz in big[:10]:
-            w(f"  ║    • {xml_sti}: {_fmt_gb(sz)}", "warn")
+            w(f"    • {xml_sti}: {_fmt_gb(sz)}", "info")
         if len(big) > 10:
-            w(f"  ║    … og {len(big) - 10} fil(er) til", "warn")
-        w("  ║  Inline-ekstraksjon leser hele fila i minnet og kan feile.", "warn")
-        w("  ║  Anbefaling: lukk andre program / frigjør minne, eller kjør på", "warn")
-        w("  ║  en maskin med mer RAM. Filer som ikke får plass hoppes over med", "warn")
-        w("  ║  tydelig melding — eksterne LOB-er og XML-patching behandles", "warn")
-        w("  ║  fortsatt (streaming, konstant minne).", "warn")
-        w("  ╚══════════════════════════════════════════════════════", "warn")
+            w(f"    … og {len(big) - 10} fil(er) til", "info")
 
     # Store tableX.xml streames rad-for-rad i stedet for å DOM-parses (som
     # bruker ~5-10× filstørrelsen i minnet). Settes fra config
@@ -6267,11 +7000,12 @@ class BlobConvertOperation(BaseOperation):
     # klasse-verdien er kun fallback (og brukes av tester som overstyrer den).
     _STREAM_INLINE_THRESHOLD = 50 * 1024 * 1024   # 50 MB (fallback)
 
-    def _extract_inline(self, xml_bytes: bytes, xml_sti: str,
+    def _extract_inline(self, xml_bytes: "bytes | None", xml_sti: str,
                         table_key: str, stats: dict, w,
                         lob_cols: dict | None = None,
                         xml_path: "Path | None" = None,
                         extract_dir: "Path | None" = None,
+                        progress=None,
                         ) -> tuple["bytes | None", "dict[str, bytes] | list[str]", int]:
         """
         Ekstraher inline LOB-innhold fra tableX.xml til eksterne filer.
@@ -6283,6 +7017,10 @@ class BlobConvertOperation(BaseOperation):
             [lob_sti, ...], n) — patchet XML OG LOB-er er allerede skrevet til
             disk. patched=None signaliserer «alt er på disk». Kalleren bruker
             listen kun til å oppdatere all_blobs/table_blobs.
+
+        `xml_bytes=None` betyr at fila ikke er lest inn (se _read_table_xml):
+        da leses alt i biter fra `xml_path`, og svaret følger streaming-
+        varianten — også når det ikke var noe å hente ((None, [], 0)).
 
         To strategier kombineres:
         A) _INLINE_TAGS (SIARD 1.0): <nclob>, <blob> etc. med tekstinnhold
@@ -6314,19 +7052,42 @@ class BlobConvertOperation(BaseOperation):
         # LOB-er allerede er EKSTERNE fil-referanser (file="...") er det ingenting
         # å ekstrahere inline. Strøm-skann derfor først (bundet minne) og hopp helt
         # over DOM-parsing hvis det ikke finnes inline-innhold.
-        if not self._has_inline_candidates(xml_bytes, lob_col_map):
+        can_stream = xml_path is not None and extract_dir is not None
+
+        def _tick(what: str):
+            # Fremdrift for tabellfiler som leses i biter (tar minutter per GB)
+            try:
+                size = Path(xml_path).stat().st_size
+            except OSError:
+                return None
+            return self._stream_tick(progress, w, xml_sti, size, what)
+
+        if xml_bytes is None:
+            if not can_stream:
+                raise ValueError("_extract_inline uten xml_bytes krever xml_path "
+                                 "og extract_dir")
+            # Sjekken leser fila rett fra disk — ingenting holdes i minnet
+            if not self._has_inline_candidates(
+                    Path(xml_path), lob_col_map,
+                    tick=_tick("ser etter inline-innhold")):
+                return None, [], 0
+        elif not self._has_inline_candidates(xml_bytes, lob_col_map):
             return xml_bytes, {}, 0
         self._ensure_lob_allocator(extract_dir)
+
+        def _stream():
+            new_stis, n = self._extract_inline_streaming(
+                Path(xml_path), xml_sti, table_key, stats, w,
+                lob_col_map, Path(extract_dir), base_path=str(PurePosixPath(xml_sti).parent),
+                tick=_tick("henter ut inline-innhold"))
+            return None, new_stis, n
 
         # ── Store filer: strøm rad-for-rad til disk (konstant minne) ──────────
         # Krever xml_path (kilde på disk) og extract_dir (der LOB-er/patchet XML
         # skrives). patched=None returneres → alt ligger allerede på disk.
-        if (xml_path is not None and extract_dir is not None
-                and len(xml_bytes) >= self._STREAM_INLINE_THRESHOLD):
-            new_stis, n = self._extract_inline_streaming(
-                Path(xml_path), xml_sti, table_key, stats, w,
-                lob_col_map, Path(extract_dir), base_path=str(PurePosixPath(xml_sti).parent))
-            return None, new_stis, n
+        if xml_bytes is None or (
+                can_stream and len(xml_bytes) >= self._STREAM_INLINE_THRESHOLD):
+            return _stream()
 
         try:
             # insert_comments=True (Python 3.8+) bevarer <!--...--> i treet
@@ -6337,9 +7098,17 @@ class BlobConvertOperation(BaseOperation):
             w(f"    XML-parsefeil {xml_sti}: {e}", "feil")
             return xml_bytes, {}, 0
         except MemoryError:
+            if can_stream:
+                # Fila var under terskelen, men treet fikk ikke plass likevel —
+                # ta den rad for rad fra disk i stedet for å hoppe over tabellen
+                w(f"    {xml_sti} får ikke plass i ledig minne — leses i biter "
+                  f"fra disk i stedet", "info")
+                return _stream()
             w(f"    [MINNE] {xml_sti} er for stor for inline-ekstraksjon i minnet "
               f"— hopper over inline for denne tabellen (eksterne LOB-er behandles "
               f"normalt). Kjør ev. 'HEX Inline Extract' først, eller øk RAM.", "feil")
+            _note_table_problem(
+                stats, xml_sti, "inline-innhold ble ikke hentet ut (for lite ledig minne)")
             return xml_bytes, {}, 0
 
         new_files:  dict[str, bytes] = {}
@@ -6526,7 +7295,8 @@ class BlobConvertOperation(BaseOperation):
     def _extract_inline_streaming(self, xml_path: Path, xml_sti: str,
                                   table_key: str, stats: dict, w,
                                   lob_col_map: dict, extract_dir: Path,
-                                  base_path: str) -> "tuple[list[str], int]":
+                                  base_path: str,
+                                  tick=None) -> "tuple[list[str], int]":
         """
         Minne-trygg inline-ekstraksjon: strømmer tableX.xml rad-for-rad
         (ET.iterparse), skriver ekstraherte LOB-er OG den patchede XML-en rett
@@ -6557,11 +7327,32 @@ class BlobConvertOperation(BaseOperation):
             src = open(xml_path, "rb")
             with open(tmp_path, "wb") as out:
                 out.write(header)
-                context = ET.iterparse(src, events=("start", "end"))
-                _ev, root = next(context)          # ("start", <table>)
+                # Kommentarer skal overleve (som i DOM-veien): advarsler om
+                # manglende filer og «Filinnhold»-merknader står som kommentarer
+                # mellom radene. insert_comments tar med dem som står inne i en
+                # rad; de mellom radene skrives ut her, der de står.
+                context = ET.iterparse(
+                    src, events=("start", "end", "comment"),
+                    parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+                root = None
+                for _ev, _el in context:
+                    if _ev == "start":             # <table> (kommentarer før den
+                        root = _el                 # ligger alt i `header`)
+                        break
+                if root is None:
+                    raise ET.ParseError("fant ikke rotelementet")
                 rootname  = _local(root.tag)
                 depth = 1
+                n_rows = 0
                 for ev, elem in context:
+                    if ev == "comment":
+                        # Før første rad: allerede med i `header`. Inne i en
+                        # rad: følger raden når den skrives ut.
+                        if depth == 1 and n_rows:
+                            elem.tail = None
+                            out.write(ET.tostring(elem, encoding="unicode").encode("utf-8"))
+                            out.write(b"\n")
+                        continue
                     if ev == "start":
                         depth += 1
                         continue
@@ -6583,6 +7374,9 @@ class BlobConvertOperation(BaseOperation):
                         out.write(b"\n")
                         elem.clear()
                         root.clear()      # frigi ferdigbehandlede rader
+                        n_rows += 1
+                        if tick is not None and not n_rows & 511:
+                            tick(src.tell())
                     elif depth == 0:
                         break
                 out.write(b"</" + rootname.encode("utf-8") + b">\n")
@@ -6592,6 +7386,9 @@ class BlobConvertOperation(BaseOperation):
                 src = None
             tmp_path.unlink(missing_ok=True)
             w(f"    FEIL streaming inline {xml_sti}: {exc}", "feil")
+            _note_table_problem(
+                stats, xml_sti,
+                f"inline-innhold ble ikke hentet ut ({str(exc) or type(exc).__name__})")
             return [], 0
         finally:
             if src is not None:
@@ -6602,7 +7399,7 @@ class BlobConvertOperation(BaseOperation):
             tmp_path.unlink(missing_ok=True)
             return [], 0
 
-        os.replace(tmp_path, xml_path)
+        replace_file(tmp_path, xml_path)   # nye forsøk om antivirus holder fila
         w(f"  {xml_sti}: {n} inline ekstrahert (streaming, konstant minne)", "ok")
         return new_stis, n
 
@@ -6627,6 +7424,7 @@ class BlobConvertOperation(BaseOperation):
 
         lock        = threading.Lock()
         n_xml_done  = 0
+        n_started   = 0
         xml_updated = 0
         max_w       = max(1, min(self.params["max_workers"], os.cpu_count() or 2))
         _lob_type_map = lob_type_map or {}
@@ -6638,9 +7436,15 @@ class BlobConvertOperation(BaseOperation):
             reverse=True)
 
         w(f"  Patcher {n_xml_total} tableX.xml ({max_w} parallelle tråder) ...", "info")
+        _unch = getattr(self, "_unchanged_lobs", None)
+        if _unch is not None:
+            _unch.freeze()
+            if len(_unch):
+                w(f"    {_fnum(len(_unch))} LOB-filer er urørt av konverteringen — lengde "
+                  f"og MD5 for dem blir stående som de er", "info")
 
         def _patch_one(args):
-            nonlocal n_xml_done, xml_updated
+            nonlocal n_xml_done, n_started, xml_updated
             table_key, xml_sti = args
 
             old_blobs = table_blobs.get(table_key, [])
@@ -6658,41 +7462,57 @@ class BlobConvertOperation(BaseOperation):
                     _fname_count[_fn] = _fname_count.get(_fn, 0) + 1
                 collision_names = {fn for fn, cnt in _fname_count.items() if cnt > 1}
 
-                by_parent: dict[Path, list[tuple[str, str, str]]] = defaultdict(list)
+                # Gruppert på mappe-STRENGEN: én Path per mappe, ikke per fil
+                by_parent_s: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
                 for zip_sti in old_blobs:
                     p   = PurePosixPath(zip_sti)
-                    pdir = extract_dir / str(p.parent)
-                    by_parent[pdir].append((p.stem, p.name, zip_sti))
+                    by_parent_s[str(p.parent)].append((p.stem, p.name, zip_sti))
 
-                for parent_dir, stem_names in by_parent.items():
-                    if not parent_dir.exists():
+                for parent_s, stem_names in by_parent_s.items():
+                    parent_dir = extract_dir / parent_s
+                    try:
+                        # Ett mappeoppslag for hele mappa. Tidligere ble hver
+                        # uendret fil i tillegg sjekket med et eget «finnes
+                        # den?»-kall — 1,3 mill. kall for én tabell, og mens
+                        # andre tabeller ble oppdatert samtidig tok det en
+                        # halvtime før tabellen i det hele tatt ble påbegynt.
+                        dir_names = os.listdir(parent_dir)
+                    except OSError:
                         continue
-                    # Bygg oppslag: rot-stamme (før første punktum) → filsti
+                    present = set(dir_names)
+                    # Bygg oppslag: rot-stamme (før første punktum) → filnavn
                     # Dette håndterer både:
                     #   record001.pdf       → rot-stamme "record001"
                     #   record001.doc.pdf   → rot-stamme "record001"
                     #   record001.docx      → rot-stamme "record001"
-                    stem_to_file: dict[str, Path] = {}
-                    for f in parent_dir.iterdir():
-                        if f.suffix.lower() in (".bin", ".txt"):
+                    stem_to_name: dict[str, str] = {}
+                    for name in dir_names:
+                        suffix = _name_suffix(name).lower()
+                        if suffix in (".bin", ".txt"):
                             continue
                         # Rot-stamme: ta hele navnet og fjern alle endelser
                         # slik at "record001.doc.pdf" → "record001"
-                        rot = f.name.split(".")[0]
+                        rot = name.split(".")[0]
                         # Foretrekk filer med kortere navn (mer spesifikk fil
                         # ikke allerede registrert, eller erstatt .bin/.txt-rester)
-                        if rot not in stem_to_file:
-                            stem_to_file[rot] = f
+                        if rot not in stem_to_name:
+                            stem_to_name[rot] = name
                         else:
                             # Foretrekk PDF over andre formater
-                            existing = stem_to_file[rot]
-                            if f.suffix.lower() == ".pdf" and existing.suffix.lower() != ".pdf":
-                                stem_to_file[rot] = f
+                            existing = stem_to_name[rot]
+                            if suffix == ".pdf" and _name_suffix(existing).lower() != ".pdf":
+                                stem_to_name[rot] = name
+                    del dir_names
 
                     for stem, orig_name, zip_sti in stem_names:
-                        if stem in stem_to_file:
-                            new_path = stem_to_file[stem]
+                        if stem in stem_to_name:
+                            new_path = parent_dir / stem_to_name[stem]
+                        elif orig_name in present:
+                            new_path = parent_dir / orig_name
                         else:
+                            # Ikke i mappelista med nøyaktig samme navn —
+                            # spør filsystemet (annen bruk av store/små
+                            # bokstaver, eller fila mangler)
                             orig = parent_dir / orig_name
                             new_path = orig if orig.exists() else None
                         if new_path is None:
@@ -6757,6 +7577,7 @@ class BlobConvertOperation(BaseOperation):
 
             if not renames and not col_renames and not line_comments and xml_sti not in xml_pre:
                 with lock:
+                    n_started  += 1
                     n_xml_done += 1
                     progress("phase_progress", done=n_xml_done, total=n_xml_total)
                 return
@@ -6764,12 +7585,18 @@ class BlobConvertOperation(BaseOperation):
             xml_file_path = extract_dir / xml_sti
             sz_bytes = xml_file_path.stat().st_size if xml_file_path.exists() else 0
             with lock:
-                pos = n_xml_done + 1
+                # Egen teller for påbegynte tabeller: «ferdige + 1» ga samme
+                # nummer til flere tabeller som ble oppdatert samtidig
+                n_started += 1
+                pos = n_started
             # Én omdøpt fil står i `renames` både med filnavn og full sti —
             # tell filer (unike mål), ikke nøkler
-            n_files = len({str(p) for p in renames.values()}
-                          | {str(p) for m in (col_renames or {}).values()
-                             for p in m.values()})
+            _uniq = {id(p): p for p in renames.values()}
+            for m in (col_renames or {}).values():
+                for p in m.values():
+                    _uniq[id(p)] = p
+            n_files = len({str(p) for p in _uniq.values()})
+            del _uniq
             extras = _xml_patch_extras(col_map, mime_cols, digest_cols)
             head = f"  [{pos}/{n_xml_total}] {xml_sti} ({_fmt_size(sz_bytes)})"
 
@@ -6842,9 +7669,12 @@ class BlobConvertOperation(BaseOperation):
 
         w(f"  XML ferdig: {_fnum(xml_updated)} filreferanse{'r' if xml_updated != 1 else ''} oppdatert", "info")
         _dc = getattr(self, "_digest_cache", None)
-        if _dc is not None and (_dc.hits or _dc.misses):
-            w(f"    Lengde/MD5: {_fnum(_dc.hits)} fra konverteringen, "
-              f"{_fnum(_dc.misses)} beregnet under XML-oppdateringen", "info")
+        _kept = _unch.kept if _unch is not None else 0
+        if (_dc is not None and (_dc.hits or _dc.misses)) or _kept:
+            w(f"    Lengde/MD5: {_fnum(_dc.hits if _dc else 0)} fra konverteringen, "
+              f"{_fnum(_dc.misses if _dc else 0)} beregnet under XML-oppdateringen"
+              + (f", {_fnum(_kept)} urørte filer ikke beregnet på nytt" if _kept else ""),
+              "info")
 
     def _patch_xml_bytes(self, xml_bytes: bytes, xml_sti: str,
                           renames: dict[str, Path],
@@ -6947,19 +7777,16 @@ class BlobConvertOperation(BaseOperation):
 
         # Kolonnebevisst O(1)-oppslag per referanse (se _patch_line_refs)
         lookup = _make_ref_lookup(ren_bytes, ren_paths, col_ren_bytes, col_ren_paths)
-        updates = 0
-        out_buf = io.BytesIO()
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=_HASH_WORKERS) as pool:
-            for line, n in _patch_lines(io.BytesIO(xml_bytes), lookup, _lc_bytes, pool,
-                                        known=getattr(self, "_digest_cache", None)):
-                updates += n
-                out_buf.write(line)
+            parts, updates = _patch_block(
+                xml_bytes, lookup, _lc_bytes, pool,
+                known=getattr(self, "_digest_cache", None),
+                unchanged=getattr(self, "_unchanged_lobs", None))
 
         if updates == 0:
             return xml_bytes, 0
 
-        result = _inject_conversion_comment(out_buf.getvalue())
+        result = _inject_conversion_comment(b"".join(parts))
         return result, updates
 
     def _patch_xml_file_inplace(
@@ -6969,6 +7796,7 @@ class BlobConvertOperation(BaseOperation):
             w,
             col_renames: "dict[int, dict[str, Path]] | None" = None,
             line_comments: "dict[str, str] | None" = None,
+            chunk_size: int = xml_stream.CHUNK_SIZE,
             **kwargs) -> int:
         """
         Patch stor tableX.xml direkte på disk.
@@ -6976,12 +7804,11 @@ class BlobConvertOperation(BaseOperation):
           - file="recN.bin"   → file="recN.pdf"
           - length="GAMMEL"   → length="NY" (fra ny PDF-fil)
           - digest="GAMMEL"   → digest="NY MD5" (beregnet fra ny PDF-fil)
-        Linje-for-linje, ingen full fil i RAM. O(1) dict-oppslag per linje.
+        Fila leses i biter av hele linjer, ingen full fil i RAM. Bare linjene
+        med en filreferanse blir behandlet (se _patch_block); resten kopieres.
         col_renames:   {col_idx: {orig_name: new_path}} for kollisjons-filnavn.
         line_comments: {orig_name: comment_str} — legg XML-kommentar etter noden.
         """
-        import hashlib as _hashlib
-
         # Inkluder ALLE renames (inkl. same-name) for digest-oppdatering
         ren_bytes: dict[bytes, bytes] = {
             k.encode("utf-8"): v.name.encode("utf-8")
@@ -7018,6 +7845,9 @@ class BlobConvertOperation(BaseOperation):
         lookup      = _make_ref_lookup(ren_bytes, ren_paths, col_ren_bytes, col_ren_paths)
         import time as _time
         t_start = t_last = _time.monotonic()
+        next_report = REPORT
+        known = getattr(self, "_digest_cache", None)
+        unchanged = getattr(self, "_unchanged_lobs", None)
 
         try:
             comment_written = False
@@ -7026,21 +7856,36 @@ class BlobConvertOperation(BaseOperation):
             with open(xml_path, "rb") as src, \
                  open(tmp_path, "wb", buffering=256 * 1024) as dst, \
                  concurrent.futures.ThreadPoolExecutor(max_workers=_HASH_WORKERS) as pool:
-                for line, n in _patch_lines(src, lookup, _lc_bytes, pool,
-                                            known=getattr(self, "_digest_cache", None)):
-                    line_no += 1
+                for buf in xml_stream.iter_line_blocks(src, chunk_size):
+                    parts, n = _patch_block(buf, lookup, _lc_bytes, pool, known=known,
+                                            unchanged=unchanged)
                     updates += n
-                    dst.write(line)
+                    line_no += buf.count(b"\n")
+                    if not buf.endswith(b"\n"):
+                        line_no += 1              # siste linje uten linjeskift
 
-                    if not comment_written and b'?>' in line:
-                        comment_written = True
-                        dst.write(comment_bytes)
+                    for part in parts:
+                        if not comment_written:
+                            # Konverteringskommentaren rett etter linja med
+                            # XML-deklarasjonen (første linje som har «?>»)
+                            k = part.find(b"?>")
+                            if k >= 0:
+                                comment_written = True
+                                le = part.find(b"\n", k)
+                                le = len(part) if le < 0 else le + 1
+                                dst.write(part[:le])
+                                dst.write(comment_bytes)
+                                dst.write(part[le:])
+                                continue
+                        dst.write(part)
 
                     # Fremdrift hver 10 % — og uansett hver halvtime (lange filer)
-                    due = (line_no % 2048 == 0
-                           and _time.monotonic() - t_last >= PROGRESS_HEARTBEAT_S)
-                    if line_no % REPORT == 0 or line_no == total_lines or due:
-                        t_last = _time.monotonic()
+                    now = _time.monotonic()
+                    if (line_no >= next_report or line_no >= total_lines
+                            or now - t_last >= PROGRESS_HEARTBEAT_S):
+                        t_last = now
+                        while next_report <= line_no:
+                            next_report += REPORT
                         pct = src.tell() / file_sz * 100 if file_sz else 0
                         msg = (f"    {xml_path.name}: "
                                f"{_fnum(line_no)}/{_fnum(total_lines)} linjer "
@@ -7048,7 +7893,7 @@ class BlobConvertOperation(BaseOperation):
                                + _eta_text(t_start, t_last, pct))
                         w(msg, "info")
 
-            tmp_path.replace(xml_path)
+            replace_file(tmp_path, xml_path)   # nye forsøk om antivirus holder fila
             done_msg = (f"    Ferdig: {xml_path.name} ({_fmt_size(xml_path.stat().st_size)}), "
                         f"{_fnum(line_no)} linjer, {_fnum(updates)} filreferanse{'r' if updates != 1 else ''} oppdatert")
             w(done_msg, "ok")

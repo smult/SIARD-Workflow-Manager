@@ -11,6 +11,7 @@ import customtkinter as ctk
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 
 
 class SettingsDialog(ctk.CTkToplevel):
@@ -28,12 +29,13 @@ class SettingsDialog(ctk.CTkToplevel):
         self.title("Globale innstillinger")
         self.configure(fg_color=COLORS["surface"])
         self.grab_set()
-        self.resizable(True, False)
+        self.resizable(True, True)
         self._on_save = on_save
         self._vars: dict[str, ctk.Variable] = {}
         self._build()
-        self.geometry("780x650")
-        self.minsize(780, 540)
+        # Klemt til skjermen (logiske piksler — se gui/dialog_fit.py); innholdet
+        # ruller, tittel og knapper står fast.
+        dialog_fit.clamp(self, 780, 650, parent, min_w=780, min_h=540)
 
     def _build(self):
         from settings import load_config, _CONFIG_FILE
@@ -860,8 +862,8 @@ class SettingsDialog(ctk.CTkToplevel):
         prog.configure(fg_color=COLORS["surface"])
         prog.transient(self)
         prog.grab_set()
-        prog.geometry("460x150")
         prog.resizable(False, False)
+        dialog_fit.clamp(prog, 460, 150, self)
         msg_var = ctk.StringVar(value="Forbereder...")
         ctk.CTkLabel(prog, textvariable=msg_var,
                      font=ctk.CTkFont(family=FONTS["mono"], size=12),
@@ -914,8 +916,8 @@ class SettingsDialog(ctk.CTkToplevel):
         prog.configure(fg_color=COLORS["surface"])
         prog.transient(self)
         prog.grab_set()
-        prog.geometry("420x140")
         prog.resizable(False, False)
+        dialog_fit.clamp(prog, 420, 140, self)
         msg_var = ctk.StringVar(value="Forbereder...")
         ctk.CTkLabel(prog, textvariable=msg_var,
                      font=ctk.CTkFont(family=FONTS["mono"], size=12),

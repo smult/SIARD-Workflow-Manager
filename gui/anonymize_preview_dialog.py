@@ -16,6 +16,7 @@ import threading
 import customtkinter as ctk
 
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 
 
 class AnonymizePreviewDialog(ctk.CTkToplevel):
@@ -28,8 +29,7 @@ class AnonymizePreviewDialog(ctk.CTkToplevel):
         self.configure(fg_color=COLORS["surface"])
         self.grab_set()
         self.resizable(True, True)
-        self.geometry("860x620")
-        self.minsize(680, 460)
+        dialog_fit.clamp(self, 860, 620, parent, min_w=680, min_h=460)
 
         self._summary = summary or {}
         self._on_confirm = on_confirm

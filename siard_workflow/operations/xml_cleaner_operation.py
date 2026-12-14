@@ -38,6 +38,8 @@ import threading
 import zipfile
 from pathlib import Path
 
+from siard_workflow.core import xml_stream
+from siard_workflow.core.atomic_write import AtomicFile
 from siard_workflow.core.base_operation import BaseOperation
 
 
@@ -72,6 +74,78 @@ def _clean_padding_spaces(xml_bytes: bytes) -> tuple[bytes, int]:
     return cleaned, n_trailing + n_inline
 
 
+_PAD = b"\\u0020"
+
+
+def _hold_back(buf: bytes) -> int:
+    """
+    Hvor en bit må deles for at rensingen skal gi samme svar som over hele
+    fila: alt før returverdien kan renses nå, resten venter på neste bit.
+
+    Det som holdes tilbake er en padding-sekvens helt på slutten (vi vet ikke
+    ennå om den fortsetter, eller om «</» følger), en påbegynt «\\u0020» og
+    en avsluttende «<».
+    """
+    pos = len(buf)
+    if buf.endswith(b"<"):
+        pos -= 1
+    else:
+        for k in range(len(_PAD) - 1, 0, -1):
+            if buf.endswith(_PAD[:k]):
+                pos -= k
+                break
+    n = len(_PAD)
+    while pos >= n and buf[pos - n:pos] == _PAD:
+        pos -= n
+    return pos
+
+
+def clean_padding_file(path, dry_run: bool = False,
+                       chunk_size: int = xml_stream.CHUNK_SIZE) -> tuple[int, int]:
+    """
+    Rens \\u0020-padding i én tableX.xml uten å ha hele fila i minnet.
+    Returnerer (antall erstatninger, bytes spart) — samme tall og samme
+    innhold som _clean_padding_spaces over hele filinnholdet.
+
+    Fila leses i biter og skrives til en midlertidig fil som byttes inn i ett
+    trinn. En fil uten padding leses bare gjennom og røres ikke.
+    """
+    path = Path(path)
+    if not xml_stream.may_contain(path, needles=(_PAD,), chunk_size=chunk_size):
+        return 0, 0
+
+    totals = [0, 0]   # erstatninger, bytes spart
+
+    def _run(write) -> None:
+        carry = b""
+        with open(path, "rb") as src:
+            while True:
+                block = src.read(chunk_size)
+                if not block:
+                    break
+                buf = carry + block if carry else block
+                cut = _hold_back(buf)
+                carry = buf[cut:]
+                if cut:
+                    cleaned, n = _clean_padding_spaces(buf[:cut])
+                    totals[0] += n
+                    totals[1] += cut - len(cleaned)
+                    write(cleaned)
+            if carry:
+                cleaned, n = _clean_padding_spaces(carry)
+                totals[0] += n
+                totals[1] += len(carry) - len(cleaned)
+                write(cleaned)
+
+    if dry_run:
+        _run(lambda _data: None)
+    else:
+        with AtomicFile(path) as out:
+            _run(out.write)
+            out.commit = totals[0] > 0
+    return totals[0], totals[1]
+
+
 def _process_one_xml(args: tuple) -> tuple:
     """
     Worker-funksjon for parallell rensing. MÅ være modulnivå for at
@@ -82,18 +156,12 @@ def _process_one_xml(args: tuple) -> tuple:
     """
     rel_sti, abs_path_str, dry_run = args
     try:
-        from pathlib import Path as _Path
-        abs_path = _Path(abs_path_str)
-        src_bytes = abs_path.read_bytes()
-        cleaned, n_repl = _clean_padding_spaces(src_bytes)
-        if n_repl == 0:
-            return (rel_sti, 0, 0, None)
-        saved = len(src_bytes) - len(cleaned)
-        if not dry_run:
-            abs_path.write_bytes(cleaned)
+        n_repl, saved = clean_padding_file(abs_path_str, dry_run=dry_run)
         return (rel_sti, n_repl, saved, None)
+    except MemoryError:
+        return (rel_sti, 0, 0, "for lite ledig minne")
     except Exception as exc:
-        return (rel_sti, 0, 0, repr(exc))
+        return (rel_sti, 0, 0, str(exc) or type(exc).__name__)
 
 
 # ── Filsystem-iterator ────────────────────────────────────────────────────────
@@ -190,9 +258,12 @@ class XmlCleanerOperation(BaseOperation):
             self._summary(w, stats, dry_run)
             progress("finish", stats=stats)
             self.produces_siard = False
+            n_failed = len(stats.get("tables_unchecked") or [])
             return self._ok(stats,
                             f"{_fnum(stats['padding_removed'])} padding-sekvenser fjernet"
-                            f", {_fnum(stats['bytes_saved'])} bytes spart")
+                            f", {_fnum(stats['bytes_saved'])} bytes spart"
+                            + (f"; {n_failed} tabellfil(er) ble IKKE renset"
+                               if n_failed else ""))
 
         # ── Standalone-modus: les inn SIARD, skriv ny SIARD ──────────────────
         self.produces_siard = True
@@ -263,22 +334,30 @@ class XmlCleanerOperation(BaseOperation):
         w(f"  Starter parallell rensing av {len(tables)} tableX.xml-filer "
           f"på {max_w} worker-prosesser ...", "info")
 
-        # Bygg argumenter (kun picklable objekter: str + bool)
+        # Bygg argumenter (kun picklable objekter: str + bool). Største fil
+        # først: de tar lengst tid, og da holder ikke én stor tabell igjen
+        # resten til slutt.
+        def _size(ap) -> int:
+            try:
+                return ap.stat().st_size
+            except OSError:
+                return 0
+        tables = sorted(tables, key=lambda t: -_size(t[1]))
         worker_args = [(rs, str(ap), dry_run) for rs, ap in tables]
 
         n_done = 0
         try:
             with concurrent.futures.ProcessPoolExecutor(
                     max_workers=max_w) as pool:
-                # `pool.map` med chunksize gir bedre batch-håndtering enn
-                # individuelle `submit`-kall for mange små filer
-                chunk_size = max(1, len(tables) // (max_w * 4))
-                for rel_sti, n_repl, saved, err in pool.map(
-                        _process_one_xml, worker_args, chunksize=chunk_size):
+                # Resultatene tas imot etter hvert som tabellene blir ferdige,
+                # så loggen og fremdriftslinja følger med underveis
+                futures = [pool.submit(_process_one_xml, a) for a in worker_args]
+                for fut in concurrent.futures.as_completed(futures):
+                    rel_sti, n_repl, saved, err = fut.result()
                     n_done += 1
                     stats["tables_scanned"] += 1
                     if err is not None:
-                        w(f"    [FEIL] {rel_sti}: {err}", "feil")
+                        self._note_failure(stats, w, rel_sti, err)
                     elif n_repl > 0:
                         stats["tables_modified"] += 1
                         stats["padding_removed"] += n_repl
@@ -298,6 +377,17 @@ class XmlCleanerOperation(BaseOperation):
 
         progress("phase_done")
 
+    @staticmethod
+    def _note_failure(stats: dict, w, rel_sti: str, err: str) -> None:
+        """
+        En tabellfil som ikke lot seg rense: meldes som feil og føres opp, så
+        den vises som avvik i sluttsammendraget og kjørerapporten.
+        """
+        sti = str(rel_sti).replace("\\", "/")
+        w(f"    [FEIL] {sti}: {err} — tabellen er IKKE renset", "feil")
+        stats.setdefault("tables_unchecked", []).append(
+            f"{sti}: \\u0020-padding ble ikke renset ({err})")
+
     def _process_sequential(self, tables: list, stats: dict, w, progress,
                             *, dry_run: bool, start_n: int = 0) -> None:
         """Sekvensiell fallback / liten-filsett-prosessering."""
@@ -313,7 +403,7 @@ class XmlCleanerOperation(BaseOperation):
             n_done += 1
             stats["tables_scanned"] += 1
             if err is not None:
-                w(f"    [FEIL] {rs}: {err}", "feil")
+                self._note_failure(stats, w, rs, err)
             elif n_repl > 0:
                 stats["tables_modified"] += 1
                 stats["padding_removed"] += n_repl
@@ -430,6 +520,12 @@ class XmlCleanerOperation(BaseOperation):
                   "padding_removed", "bytes_saved"):
             v = stats.get(k, 0)
             w(f"    {labels[k]:<28} {_fnum(v)}", "info")
+        failed = stats.get("tables_unchecked") or []
+        if failed:
+            w(f"  AVVIK: {len(failed)} tabellfil(er) ble ikke renset og må "
+              f"følges opp:", "feil")
+            for note in failed:
+                w(f"    • {note}", "feil")
         if dry_run:
             w("    (TØRKJØRING — ingen filer skrevet)", "warn")
         w("=" * 56)

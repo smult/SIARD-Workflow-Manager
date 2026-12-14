@@ -18,6 +18,7 @@ import customtkinter as ctk
 from typing import Optional
 
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 
 
 def _fmt_bytes(n: int) -> str:
@@ -44,8 +45,7 @@ class SchemaSelectorDialog(ctk.CTkToplevel):
         self.configure(fg_color=COLORS["surface"])
         self.grab_set()
         self.resizable(True, True)
-        self.geometry("760x560")
-        self.minsize(600, 400)
+        dialog_fit.clamp(self, 760, 560, parent, min_w=600, min_h=400)
 
         self._schemas = schemas
         self._on_confirm = on_confirm

@@ -16,6 +16,7 @@ import customtkinter as ctk
 from typing import Optional
 
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 
 
 class EmptySchemaNameDialog(ctk.CTkToplevel):
@@ -36,11 +37,10 @@ class EmptySchemaNameDialog(ctk.CTkToplevel):
         self.title("Manglende schema-navn")
         self.configure(fg_color=COLORS["surface"])
         self.grab_set()
-        self.resizable(True, False)
+        self.resizable(True, True)
         n = len(empties)
         h = min(620, 240 + 80 * n)
-        self.geometry(f"640x{h}")
-        self.minsize(500, 240)
+        dialog_fit.clamp(self, 640, h, parent, min_w=500, min_h=240)
 
         self._empties = empties
         self._existing_names = {str(s).strip() for s in (existing_names or set()) if s}

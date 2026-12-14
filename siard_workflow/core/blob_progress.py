@@ -10,6 +10,9 @@ det stoppet — også etter flere avbrudd.
   D<TAB><zip_sti><TAB><til_fil><TAB><kommentar>          — fil ferdig behandlet
   R<TAB><opprinnelig filnavn><TAB><ny sti (relativ)><TAB><kommentar>
                                                           — konverteringsregister
+  T<TAB><nanosekunder>   — når steget første gang startet på denne mappa
+                           (filsystemets klokke). En LOB-fil endret før det
+                           er urørt av alle kjøringer av steget.
 
 Fila skrives fortløpende (én linje per fil, flush), og leses bare når den
 hører til samme utpakkede mappe med samme navneinnstillinger — en ny utpakking
@@ -67,6 +70,10 @@ class BlobProgress:
         # Statistikk fra tidligere (avbrutte) kjøringer — én «S»-linje per kjøring
         self.prior_stats: list[dict] = []
         self.discarded_reason = ""
+        # Stegets første start på denne mappa («T»-linja), eller None
+        self.started_ns: "int | None" = None
+        # Fila på disk gjelder en annen utpakket mappe — denne mappa er ny
+        self.other_folder = False
 
     # ── Lesing ────────────────────────────────────────────────────────────────
 
@@ -82,6 +89,7 @@ class BlobProgress:
                     return 0
                 if head[2] != _key(self.extract_dir):
                     self.discarded_reason = "hører til en annen utpakket mappe"
+                    self.other_folder = True
                     return 0
                 try:
                     old = json.loads(head[3] or "{}")
@@ -103,6 +111,13 @@ class BlobProgress:
                             self.prior_stats.append(json.loads(parts[1]))
                         except Exception:
                             pass
+                    elif parts[0] == "T" and len(parts) >= 2:
+                        try:
+                            ns = int(parts[1])
+                            if ns > 0 and (self.started_ns is None or ns < self.started_ns):
+                                self.started_ns = ns
+                        except ValueError:
+                            pass
                     elif parts[0] == "R" and len(parts) >= 3 and parts[1]:
                         self.registry[parts[1]] = (parts[2],
                                                    parts[3] if len(parts) > 3 else "")
@@ -112,6 +127,7 @@ class BlobProgress:
             self.done_rows.clear()
             self.prior_stats.clear()
             self.registry.clear()
+            self.started_ns = None
             return 0
         return len(self.done)
 
@@ -184,6 +200,18 @@ class BlobProgress:
             except Exception:
                 pass
 
+    def record_started(self, ns: int) -> None:
+        """Når steget første gang startet på mappa (se «T» øverst)."""
+        if not self._fh or not ns:
+            return
+        with self._lock:
+            try:
+                self._fh.write(f"T\t{int(ns)}\n")
+                self._fh.flush()
+                self.started_ns = int(ns)
+            except Exception:
+                pass
+
     def record_stats(self, stats: dict) -> None:
         """Tellinger for denne kjøringen (summeres med tidligere ved neste)."""
         if not self._fh:
@@ -221,6 +249,38 @@ class BlobProgress:
             self.path.unlink(missing_ok=True)
         except Exception:
             pass
+
+
+def forget(path) -> bool:
+    """
+    Glem hvilke filer som er ferdige, så steget starter fra begynnelsen på
+    samme utpakkede mappe. Tidspunktet for stegets første start («T») blir
+    stående: filer som ble endret av det avbrutte forsøket må fortsatt kunne
+    skilles fra de urørte. Uten et slikt tidspunkt slettes fila.
+    Returnerer sann når fila fantes.
+    """
+    path = Path(path)
+    if not path.exists():
+        return False
+    keep: list = []
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            head = f.readline()
+            if head.split("\t")[0] == _MAGIC:
+                t_lines = [ln for ln in f if ln.startswith("T\t")]
+                if t_lines:
+                    keep = [head if head.endswith("\n") else head + "\n", t_lines[0]]
+    except Exception:
+        keep = []
+    try:
+        if keep:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.writelines(keep)
+        else:
+            path.unlink()
+    except Exception:
+        pass
+    return True
 
 
 class PersistentRegistry(dict):

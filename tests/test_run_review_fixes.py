@@ -187,7 +187,45 @@ def test_remote_wait_logged() -> None:
     while not fake._log_queue.empty():
         msgs.append(fake._log_queue.get()[1])
     _ok(any("Venter på svar: Legge til Standardiser filendelser?" in m for m in msgs),
-        "ventingen på et svar står i kjøreloggen")
+        "ventingen på et svar står i loggpanelet")
+
+    # … og i kjøreloggen (fila), med et livstegn som sier at det ventes.
+    # Kristiansand 10.12.2026: DIAS-vinduet sto ubesvart i over fire timer, og
+    # livstegnet sa «Fortsatt i gang» hele tiden.
+    from siard_workflow.core.file_logger import WorkflowFileLogger
+    with tempfile.TemporaryDirectory(prefix="siard_wait_") as d:
+        with WorkflowFileLogger(Path(d), "vent", heartbeat_s=3600) as fl:
+            beats: list = []
+
+            class _Done:
+                """Som threading.Event, men tar et livstegn mens det ventes."""
+                def wait(self, timeout=None):
+                    beats.append(fl.heartbeat())
+                    return True
+
+            fake = SimpleNamespace(_remote_hub=None, _log_queue=queue.Queue(),
+                                   _run_file_logger=lambda: fl)
+            A.App._remote_wait(fake, _Done(), "DIAS-pakking: kontroller innstillingene",
+                               "tekst", [("ja", "Ja")], lambda k: True)
+            after = fl.heartbeat()
+
+            # Pause har forrang: spørsmålet overstyrer ikke og opphever ikke
+            fl.set_hold("PÅ PAUSE")
+            A.App._remote_wait(fake, _Done(), "Et annet spørsmål", "tekst",
+                               [("ja", "Ja")], lambda k: True)
+            paused = fl.hold_text
+            fl.set_hold(None)
+            log_path = fl._path
+        text = log_path.read_text(encoding="utf-8")
+    _ok("Venter på svar: DIAS-pakking: kontroller innstillingene" in text,
+        "ventingen på et svar står i kjøreloggen (fila)")
+    _ok("VENTER PÅ SVAR" in beats[0] and "DIAS-pakking" in beats[0]
+        and "Fortsatt i gang" not in beats[0],
+        "livstegnet sier at det ventes på svar, ikke «Fortsatt i gang»")
+    _ok("Fortsatt i gang" in after and "VENTER PÅ SVAR" not in after,
+        "etter svaret går livstegnet tilbake til «Fortsatt i gang»")
+    _ok("PÅ PAUSE" in beats[1] and paused == "PÅ PAUSE",
+        "en pause som allerede gjelder blir stående")
 
 
 def test_gs_collect_off(tmp: Path) -> None:

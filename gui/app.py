@@ -22,6 +22,7 @@ from gui.operations_panel import OperationsPanel, set_current_siard_path
 from gui.log_panel import LogPanel
 from gui.header_panel import HeaderDock
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 from gui.settings_dialog import SettingsDialog
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -187,19 +188,13 @@ class _PipelineSuggestionDialog(ctk.CTkToplevel):
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Dynamisk høyde ut fra faktisk innhold (klemt til 85 % av skjermen),
-        # sentrert over foreldrevinduet.
-        self.update_idletasks()
-        needed = (header.winfo_reqheight()
-                  + msg_label.winfo_reqheight()
-                  + btn_row.winfo_reqheight()
-                  + 64)                       # marginer/paddings + scroll-ramme
-        h = max(240, min(needed, int(self.winfo_screenheight() * 0.85)))
-        pw, ph = parent.winfo_width(), parent.winfo_height()
-        px, py = parent.winfo_x(), parent.winfo_y()
-        x = px + (pw - w) // 2
-        y = py + (ph - h) // 2
-        self.geometry(f"{w}x{h}+{x}+{y}")
+        # Høyde ut fra faktisk innhold, aldri større enn skjermen (da ruller
+        # meldingen), bred nok til knappene, sentrert over foreldrevinduet.
+        # Regnes i logiske piksler — se gui/dialog_fit.py.
+        w = dialog_fit.width_for(self, w, btn_row, parent=parent)
+        msg_label.configure(wraplength=w - 64)
+        dialog_fit.fit_to_content(self, w, scroll=msg_frame, parent=parent,
+                                  min_height=200)
 
     def _on_ja(self):
         self.result = "ja"
@@ -285,12 +280,10 @@ class _LibreOfficeWarningDialog(ctk.CTkToplevel):
         self.protocol("WM_DELETE_WINDOW", self._stopp)
         self.bind("<Escape>", lambda _e: self._stopp())
 
-        self.update_idletasks()
-        needed = header.winfo_reqheight() + msg_label.winfo_reqheight() + btn_row.winfo_reqheight() + 100
-        h = max(280, min(needed, int(self.winfo_screenheight() * 0.85)))
-        x = parent.winfo_x() + (parent.winfo_width() - w) // 2
-        y = parent.winfo_y() + (parent.winfo_height() - h) // 2
-        self.geometry(f"{w}x{h}+{x}+{y}")
+        w = dialog_fit.width_for(self, w, btn_row, parent=parent)
+        msg_label.configure(wraplength=w - 64)
+        dialog_fit.fit_to_content(self, w, scroll=msg_frame, parent=parent,
+                                  min_height=220)
 
     def _open_download(self):
         import webbrowser
@@ -1334,7 +1327,7 @@ class App(ctk.CTk):
 
     def _forget_blob_progress(self, pf) -> str:
         """Slett BLOB-progresjonen, så steget starter fra begynnelsen."""
-        from siard_workflow.core.blob_progress import progress_path
+        from siard_workflow.core.blob_progress import forget, progress_path
         src = Path(pf.source_siard) if pf.source_siard else None
         if src is None:
             return ""
@@ -1346,12 +1339,10 @@ class App(ctk.CTk):
                 stems.add(Path(cp.output_siard).stem)
         for stem in stems:
             for p in (progress_path(log_dir, stem),):
-                if p.exists():
-                    try:
-                        p.unlink()
-                        removed.append(p.name)
-                    except Exception:
-                        pass
+                # Lista over ferdige filer glemmes; tidspunktet for stegets
+                # første start blir stående (se blob_progress.forget)
+                if forget(p):
+                    removed.append(p.name)
         return f" (progresjon slettet: {', '.join(removed)})" if removed else ""
 
     def _rename_project_for(self, old: Path, new: Path) -> None:
@@ -1945,7 +1936,7 @@ class App(ctk.CTk):
         elif ok and after != before and "lagt til" not in status and "slått på" not in status:
             status += " — arbeidsflyten oppdatert"
         lvl = "muted" if ok and status.startswith(("ingen funn", "ikke aktuelt", "allerede")) \
-              else ("ok" if ok else "warn")
+              else ("ok" if ok and not status.startswith("ADVARSEL") else "warn")
         self._log(f"    {status} ({time.monotonic() - t0:.1f} s)", lvl)
         return ok
 
@@ -2665,6 +2656,71 @@ class App(ctk.CTk):
         self._pf("avbrutt av operatør")
         return False
 
+    def _memory_preflight(self, ops: list) -> bool:
+        """
+        Lite ledig minne før en lang kjøring: si fra, og vis hvilke programmer
+        som holder minnet. Går Windows tom underveis, forsvinner programmet uten
+        feilmelding (des. 2026: WSL holdt 17 GB, kjøringen døde etter 11 timer).
+        Sjekk på nytt / Fortsett likevel / Avbryt. True = fortsett.
+        """
+        from siard_workflow.core import sysmem as SM
+        if not ({"unpack_siard", "blob_convert", "hex_extract"}
+                & {op.operation_id for op in ops}):
+            self._pf("ikke aktuelt (ingen utpakking eller konvertering)")
+            return True
+
+        def gb(n) -> str:
+            return f"{n / 1024 ** 3:.1f}".replace(".", ",")
+
+        rechecked = False
+        while True:
+            st = SM.memory_status()
+            if not st:
+                self._pf("ikke aktuelt (minnestatus kan ikke leses)")
+                return True
+            summary = f"{gb(st['available'])} GB ledig av {gb(st['total'])} GB"
+            if st.get("commit_available") is not None:
+                summary += f"; virtuelt minne {gb(st['commit_available'])} GB ledig"
+            reasons = SM.low_memory_reasons(st)
+            if not reasons:
+                self._pf(summary + (" — nok etter ny sjekk" if rechecked else " — nok"))
+                return True
+            self._update_status_right("Preflight: finner programmene som bruker minnet …")
+            self.update_idletasks()
+            top = SM.top_memory_processes(4)
+            top_txt = ", ".join(f"{name} {gb(b)} GB" for name, b, _c in top)
+            self._pf(f"ADVARSEL: lite minne — {summary}" + (f"; størst: {top_txt}" if top else "")
+                     + " — viser varsel")
+            lines = reasons + [
+                "",
+                "Lange steg (HEX-uttrekk, BLOB-konvertering) bruker flere GB selv, "
+                "særlig med millioner av LOB-filer. Går maskinen tom for minne "
+                "underveis, forsvinner programmet uten feilmelding, og kjøringen må "
+                "fortsettes fra siste fullførte steg."]
+            if top:
+                lines += ["", "Programmene som bruker mest minne nå:"]
+                for name, b, count in top:
+                    lines.append(f"    {name}: {gb(b)} GB"
+                                 + (f" ({count} prosesser)" if count > 1 else ""))
+                for name, _b, _c in top:
+                    hint = SM.PROCESS_HINTS.get(name.lower())
+                    if hint:
+                        lines += ["", f"{name}: {hint}."]
+            lines += ["", "Lukk det som ikke trengs, og velg «Sjekk på nytt»."]
+            dialog = _PipelineSuggestionDialog(
+                self, "\n".join(lines), heading="Lite ledig minne",
+                yes_text="Sjekk på nytt", no_text="Fortsett likevel")
+            dialog.title("Lite ledig minne")
+            self.wait_window(dialog)
+            if dialog.result == "ja":
+                rechecked = True
+                continue
+            if dialog.result == "nei":
+                self._pf((self._pf_status or "") + " → fortsetter likevel")
+                return True
+            self._pf((self._pf_status or "") + " → avbrutt av operatør")
+            return False
+
     def _date_span_preflight(self, ops: list) -> bool:
         """
         Mangler <dataOriginTimespan> (tolkbart datospenn) i metadata.xml, og
@@ -2837,7 +2893,8 @@ class App(ctk.CTk):
         """Sluttsammendrag i loggfila: resultat, tid, steg, advarsler, filer."""
         from siard_workflow.core import fmt
         from siard_workflow.core.run_summary import (
-            build_run_summary, collect_outputs, data_loss_notes, failure_counts)
+            build_run_summary, collect_outputs, data_loss_notes, failure_counts,
+            unchecked_tables)
         try:
             results = dict(getattr(ctx, "results", {}) or {})
             failed, kept = failure_counts(results)
@@ -2853,7 +2910,8 @@ class App(ctk.CTk):
                 n_warnings=file_logger.n_warnings, n_errors=file_logger.n_errors,
                 outputs=collect_outputs(results, extra),
                 failed_files=failed, kept_files=kept, held=held, aborted=aborted,
-                data_loss=data_loss_notes(results))
+                data_loss=data_loss_notes(results),
+                unchecked=unchecked_tables(results))
             file_logger.log("", "info")
             for lvl, text in lines:
                 file_logger.log(text, lvl, raw=True)
@@ -2881,6 +2939,18 @@ class App(ctk.CTk):
         t_wait = _time.monotonic()
         if logq is not None:
             logq.put(("log", f"  Venter på svar: {title} …", "info"))
+        # … og i kjøreloggen (fila). Meldingen over når bare loggpanelet, så et
+        # spørsmål som sto ubesvart i timevis ga «Fortsatt i gang» i livstegnet.
+        hold_text = f"VENTER PÅ SVAR («{title}» — svar i programmet)"
+        fl = None
+        try:
+            fl = self._run_file_logger()
+            if fl is not None:
+                fl.log(f"  Venter på svar: {title} …", "info")
+                if fl.hold_text is None:     # pause/stopp har forrang
+                    fl.set_hold(hold_text)
+        except Exception:
+            fl = None
         remote = None
         try:
             hub = self._remote_hub
@@ -2914,6 +2984,14 @@ class App(ctk.CTk):
             self._wait_total = self.__dict__.get("_wait_total", 0.0) + waited
             if logq is not None and waited >= 60:
                 logq.put(("log", f"  Svar på «{title}» etter {fmt_duration(waited)}", "info"))
+            try:
+                if fl is not None:
+                    if fl.hold_text == hold_text:
+                        fl.set_hold(None)
+                    if waited >= 60:
+                        fl.log(f"  Svar på «{title}» etter {fmt_duration(waited)}", "info")
+            except Exception:
+                pass
 
     @staticmethod
     def _answer_suggestion(dlg, key: str) -> bool:
@@ -3618,6 +3696,7 @@ class App(ctk.CTk):
             ("Programvare (pakker og programmer)",         self._dependency_preflight),
             ("LibreOffice (konvertering)",                 self._libreoffice_preflight),
             ("Diskplass (temp/output)",                    self._disk_space_preflight),
+            ("Minne (ledig RAM)",                          self._memory_preflight),
             ("Antivirus og temp-disk (mange filer)",       self._antivirus_preflight),
             ("Tabellfiler i temp-mappa (gjenopptak)",      self._table_files_preflight),
         ]
@@ -5229,20 +5308,31 @@ class App(ctk.CTk):
                      font=ctk.CTkFont(family=FONTS["mono"], size=13, weight="bold"),
                      text_color=COLORS["accent"], anchor="w"
                      ).pack(fill="x", padx=18, pady=(16, 4))
-        lbl = ctk.CTkLabel(win, text="", justify="left", anchor="w", wraplength=400,
-                           font=ctk.CTkFont(family=FONTS["mono"], size=11),
-                           text_color=COLORS["text"])
-        lbl.pack(fill="x", padx=18, pady=(0, 10))
-        ctk.CTkButton(
+        # Knappen pakkes først (nederst), så den aldri skyves ut av teksten.
+        btn = ctk.CTkButton(
             win, text="Avslutt nå (ikke vent)", height=30,
             fg_color=COLORS["danger_bg"], hover_color=COLORS["danger_hover"],
             text_color=COLORS["danger_text"], border_color=COLORS["danger_border"],
             border_width=1, font=ctk.CTkFont(family=FONTS["mono"], size=11),
-            command=lambda: self._exit_app(forced=True)).pack(padx=18, pady=(0, 16), anchor="e")
-        win.update_idletasks()
-        w, h = 440, max(150, win.winfo_reqheight())
-        win.geometry(f"{w}x{h}+{self.winfo_x() + (self.winfo_width() - w) // 2}"
-                     f"+{self.winfo_y() + (self.winfo_height() - h) // 2}")
+            command=lambda: self._exit_app(forced=True))
+        btn.pack(side="bottom", padx=18, pady=(0, 16), anchor="e")
+
+        def _wait_text(waited: float) -> str:
+            fl = self._run_file_logger()
+            step = (getattr(fl, "_step", "") or "").strip()
+            return ("Venter på at "
+                    + (f"steget «{step}»" if step else "kjøringen")
+                    + f" stopper og prosjektet lagres … {int(waited)} s\n\n"
+                    f"Programmet avsluttes uansett etter {self._CLOSE_GRACE_S} s.")
+
+        # Høyden måles med teksten som faktisk skal vises (den var tom før,
+        # og vinduet ble for lavt når teksten kom).
+        lbl = ctk.CTkLabel(win, text=_wait_text(0), justify="left", anchor="w",
+                           wraplength=400,
+                           font=ctk.CTkFont(family=FONTS["mono"], size=11),
+                           text_color=COLORS["text"])
+        lbl.pack(side="top", fill="x", padx=18, pady=(0, 10))
+        dialog_fit.fit_to_content(win, 440, parent=self, min_height=150, wide=(btn,))
         try:
             win.transient(self)
             win.lift()
@@ -5260,14 +5350,8 @@ class App(ctk.CTk):
             if waited >= self._CLOSE_GRACE_S:
                 self._exit_app(forced=True)
                 return
-            fl = self._run_file_logger()
-            step = (getattr(fl, "_step", "") or "").strip()
             try:
-                lbl.configure(text=(
-                    "Venter på at "
-                    + (f"steget «{step}»" if step else "kjøringen")
-                    + f" stopper og prosjektet lagres … {int(waited)} s\n\n"
-                    f"Programmet avsluttes uansett etter {self._CLOSE_GRACE_S} s."))
+                lbl.configure(text=_wait_text(waited))
             except Exception:
                 pass
             self.after(250, _poll)

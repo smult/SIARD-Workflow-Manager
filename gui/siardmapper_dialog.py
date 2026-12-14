@@ -29,6 +29,7 @@ from typing import Dict, List, Optional
 import customtkinter as ctk
 
 from gui.styles import COLORS, FONTS, FontRegistry
+from gui import dialog_fit
 from siard_workflow.core.fmt import num as _fnum, size as _fsize
 from siard_workflow.core.table_rows import (
     Cancelled, RowPage, SiardZip, TableRows, table_opener)
@@ -1734,8 +1735,14 @@ class SiardMapperDialog(ctk.CTkToplevel):
             text_color=COLORS["accent"], anchor="w",
         ).pack(side="left", padx=12, pady=10)
 
+        # Knapperaden pakkes før den rullbare rammen (side=bottom), så
+        # knappene alltid er synlige.
+        btn_frm = ctk.CTkFrame(win, fg_color="transparent")
+        btn_frm.pack(side="bottom", fill="x", padx=12, pady=(4, 14))
+        btn_frm.grid_columnconfigure((0, 1), weight=1)
+
         scroll = ctk.CTkScrollableFrame(win, fg_color=COLORS["bg"])
-        scroll.pack(fill="both", expand=True, padx=12, pady=8)
+        scroll.pack(side="top", fill="both", expand=True, padx=12, pady=8)
         scroll.grid_columnconfigure(0, weight=1)
 
         widgets: dict[str, tk.StringVar | ctk.CTkTextbox] = {}
@@ -1768,10 +1775,6 @@ class SiardMapperDialog(ctk.CTkToplevel):
                 ).grid(row=r * 2 + 1, column=0, sticky="ew", pady=(0, 2))
                 widgets[key] = sv
 
-        btn_frm = ctk.CTkFrame(win, fg_color="transparent")
-        btn_frm.pack(fill="x", padx=12, pady=(4, 14))
-        btn_frm.grid_columnconfigure((0, 1), weight=1)
-
         def _ok():
             overrides = {}
             for key, widget in widgets.items():
@@ -1798,13 +1801,10 @@ class SiardMapperDialog(ctk.CTkToplevel):
         ).grid(row=0, column=1, sticky="ew")
 
         win.protocol("WM_DELETE_WINDOW", win.destroy)
-        win.update_idletasks()
-        w = 520
-        h = min(620, win.winfo_reqheight() + 60)
-        x = self.winfo_x() + (self.winfo_width()  - w) // 2
-        y = self.winfo_y() + (self.winfo_height() - h) // 2
-        win.geometry(f"{w}x{h}+{x}+{y}")
         win.resizable(True, True)
+        dialog_fit.fit_to_content(win, 520, scroll=scroll, parent=self,
+                                  min_height=260, max_height=680,
+                                  wide=(btn_frm,), min_w=400, min_h=260)
 
     # ── Re-match ──────────────────────────────────────────────────────────────
 

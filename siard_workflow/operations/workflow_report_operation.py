@@ -152,6 +152,11 @@ def follow_up_items(step_results: list, ctx_results: dict) -> "tuple[list, int]"
     from siard_workflow.core.run_summary import data_loss_notes
     for note in data_loss_notes({"unpack_siard": by_id.get("unpack_siard") or {}}):
         items.append(f"DATATAP: {note} (operatøren valgte å fortsette)")
+    # Tabellfiler XML-renseren eller BLOB-konverteringen ikke fikk behandlet fullt ut
+    from siard_workflow.core.run_summary import UNCHECKED_TABLE_STEPS, unchecked_tables
+    for op_id, step_name in UNCHECKED_TABLE_STEPS.items():
+        for note in unchecked_tables({op_id: by_id.get(op_id) or {}}):
+            items.append(f"Tabellfil ikke fullstendig behandlet i {step_name} — {note}")
     fs = (by_id.get("blob_convert") or {}).get("failure_summary") or {}
     failed, _kept, kept_keys = _split_failures(fs)
     labels, counts = fs.get("labels") or {}, fs.get("counts") or {}
@@ -1485,17 +1490,49 @@ def _failure_section(fs: dict, inner_w, _kv_table, s_sub, s_small,
     entries = sorted((e for e in fs.get("entries", []) if e["kategori"] != "signert"),
                      key=lambda e: (order.index(e["kategori"])
                                     if e["kategori"] in order else 99, e["fil"]))
-    shown = entries[:MAX_FAILURE_ROWS]
+    # Like filer (samme MD5) vises som én linje med antall og rader — 66 like
+    # linjer sier mindre enn «31 like filer, rad …»
+    ident = fs.get("identical") or {}
+    groups = {g["md5"]: g for g in ident.get("groups", []) if g.get("antall", 0) > 1}
+    lines: list = []                      # (oppføring, gruppe eller None)
+    seen_md5: set = set()
+    for e in entries:
+        g = groups.get(e.get("md5") or "")
+        if g is None:
+            lines.append((e, None))
+        elif g["md5"] not in seen_md5:
+            seen_md5.add(g["md5"])
+            lines.append((e, g))
+    shown = lines[:MAX_FAILURE_ROWS]
+    n_shown = sum(g["antall"] if g else 1 for _e, g in shown)
     total = total - int(counts.get("signert", 0))
-    data = [[Paragraph(h, head) for h in ("Årsak", "Fil", "Tabell/kolonne", "Format", "Detaljer")]]
-    for e in shown:
+    if ident.get("text"):
+        out.append(Paragraph(escape(f"Like filer: {ident['text']}. Like filer står som "
+                                    f"én linje i tabellen."), s_small))
+        out.append(Spacer(1, 0.1 * cm))
+    data = [[Paragraph(h, head) for h in ("Årsak", "Fil", "Tabell/kolonne og rad", "Format",
+                                          "Detaljer")]]
+    for e, g in shown:
         fil = e["fil"].split("::")[-1]
+        where = e.get("plassering", "")
+        if g:
+            fil = f"{_n(g['antall'])} like filer, f.eks. {fil}"
+            rows = g.get("rader") or []
+            if rows:
+                where += (" — rad " + ", ".join(_n(r) for r in rows[:12])
+                          + (f" og {_n(len(rows) - 12)} til" if len(rows) > 12 else ""))
+        elif e.get("rad"):
+            where += f" — rad {_n(e['rad'])}"
+        detail = _NOISE_RE.sub("", e.get("arsak", ""))[:400]
+        note = g.get("merknad", "") if g else e.get("merknad", "")
+        if note:
+            detail += f" {note}."
         data.append([
             Paragraph(escape(labels.get(e["kategori"], e["kategori"])), cell),
             Paragraph(escape(fil), cell),
-            Paragraph(escape(e.get("plassering", "")), cell),
+            Paragraph(escape(where), cell),
             Paragraph(escape(e.get("format", "")), cell),
-            Paragraph(escape(_NOISE_RE.sub("", e.get("arsak", "")))[:400], cell),
+            Paragraph(escape(detail), cell),
         ])
     tbl = Table(data, colWidths=[inner_w * 0.15, inner_w * 0.27, inner_w * 0.24,
                                  inner_w * 0.07, inner_w * 0.27], repeatRows=1)
@@ -1511,10 +1548,13 @@ def _failure_section(fs: dict, inner_w, _kv_table, s_sub, s_small,
     ]))
     if shown:
         out.append(tbl)
-    rest = total - len(shown)
+    rest = total - n_shown
     note = []
     if rest > 0:
         note.append(f"{_n(rest)} fil(er) til er ikke vist her.")
+    if any(e.get("rad") for e, _g in shown):
+        note.append("Rad = radens plass i tabellfila (første rad = 1); primærnøkkel "
+                    "per fil står i regnearket")
     if fs.get("csv_path"):
         note.append(f"Komplett liste (regneark): {Path(fs['csv_path']).name}")
     if fs.get("log_path"):

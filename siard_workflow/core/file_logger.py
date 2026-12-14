@@ -118,6 +118,12 @@ class WorkflowFileLogger:
         """
         self._hold = (text, datetime.datetime.now(), time.monotonic()) if text else None
 
+    @property
+    def hold_text(self) -> "str | None":
+        """Teksten kjøringen står stille med nå (None når den går)."""
+        hold = self._hold
+        return hold[0] if hold else None
+
     def __enter__(self):
         self.log_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")

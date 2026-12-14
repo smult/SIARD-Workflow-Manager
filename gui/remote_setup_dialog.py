@@ -15,6 +15,7 @@ import threading
 import customtkinter as ctk
 
 from gui.styles import COLORS, FONTS, LOG_COLORS
+from gui import dialog_fit
 
 TEST_TIMEOUT_S = 120
 
@@ -30,8 +31,7 @@ class RemoteSetupDialog(ctk.CTkToplevel):
         self._closed = False
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._build()
-        self.geometry("680x640")
-        self.minsize(600, 560)
+        dialog_fit.clamp(self, 680, 640, parent, min_w=600, min_h=560)
 
     # Verdier fra innstillingsvinduet
     def _cfg(self, key: str, default=None):

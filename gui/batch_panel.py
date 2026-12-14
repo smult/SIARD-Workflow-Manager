@@ -11,6 +11,7 @@ from typing import Callable
 
 import customtkinter as ctk
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 
 
 class BatchFileRow(ctk.CTkFrame):
@@ -73,7 +74,7 @@ class BatchWindow(ctk.CTkToplevel):
     def __init__(self, parent, get_workflow_ops: Callable, manager):
         super().__init__(parent)
         self.title("Batch-behandling")
-        self.geometry("760x560")
+        dialog_fit.clamp(self, 760, 560, parent, min_w=560, min_h=360)
         self.configure(fg_color=COLORS["bg"])
         self.grab_set()
 

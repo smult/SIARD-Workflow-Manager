@@ -14,6 +14,7 @@ from typing import Callable
 import customtkinter as ctk
 
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 
 GITHUB_REPO     = "smult/SIARD-Workflow-Manager"
 API_URL         = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -159,10 +160,10 @@ class UpdateDialog(ctk.CTkToplevel):
         self._close_btn.pack(side="right")
         self.protocol("WM_DELETE_WINDOW", self._close)
 
-        self.update_idletasks()
-        px = parent.winfo_rootx() + (parent.winfo_width() - W) // 2
-        py = parent.winfo_rooty() + (parent.winfo_height() - H) // 2
-        self.geometry(f"{W}x{H}+{px}+{py}")
+        # Klemt til skjermen og bred nok til knappene (stor skrift); knapper og
+        # status er festet nederst, endringsloggen tar resten og ruller selv.
+        dialog_fit.clamp(self, max(W, dialog_fit.content_width(self, btn_frame, pad=48)),
+                         H, parent)
 
     # ── hjelpere ─────────────────────────────────────────────────────────────
 

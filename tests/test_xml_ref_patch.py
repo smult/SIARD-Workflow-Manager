@@ -188,16 +188,24 @@ def test_inplace_progress(tmp: Path) -> None:
     renames = {f"rec{i}.bin": new for i in range(30_000)}
     msgs: list = []
     old = B.PROGRESS_HEARTBEAT_S
-    B.PROGRESS_HEARTBEAT_S = 0      # fremdrift ved hver sjekk (hver 2048. linje)
+    B.PROGRESS_HEARTBEAT_S = 0      # fremdrift ved hver sjekk (for hver bit som leses)
     try:
         n = B.BlobConvertOperation()._patch_xml_file_inplace(
             xml, renames, lambda m, lvl="info": msgs.append(m),
-            line_comments={"rec1.bin": "konvertert"})
+            line_comments={"rec1.bin": "konvertert"},
+            chunk_size=64 * 1024)   # fila er ca. 1,9 MB → rundt 30 biter
     finally:
         B.PROGRESS_HEARTBEAT_S = old
     data = xml.read_text("utf-8")
     _ok(n == 30_000 and data.count('length="7"') == 30_000, "30 000 referanser oppdatert på disk")
-    _ok(data.count("<!-- konvertert -->") == 1, "kommentar bare på rec1 (ikke rec10, rec100 …)")
+    _ok(data.count("Dokumentkonvertering utfort") == 1
+        and data.index("<?xml") < data.index("Dokumentkonvertering utfort") < data.index("<table>"),
+        "konverteringskommentaren står én gang, rett etter XML-deklarasjonen")
+    done = [m for m in msgs if "Ferdig" in m]
+    # 2 linjer før radene + 30 000 rader + </table>
+    _ok(len(done) == 1 and "".join(ch for ch in done[0].split("), ")[1].split(" linjer")[0]
+                                   if ch.isdigit()) == "30003",
+        f"antall linjer i sluttmeldingen som ved linjevis lesing: {done}")
     prog = [m for m in msgs if "linjer (" in m]
     _ok(11 < len(prog) < 60, f"fremdrift også på tid, ikke bare hver 10 % ({len(prog)} meldinger)")
 

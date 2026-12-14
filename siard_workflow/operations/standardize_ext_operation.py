@@ -45,6 +45,8 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from siard_workflow.core import fmt, xml_stream
+from siard_workflow.core.atomic_write import replace_file
 from siard_workflow.core.base_operation import BaseOperation, OperationResult
 from siard_workflow.core.context import WorkflowContext
 from siard_workflow.core.lob_naming import (
@@ -54,6 +56,13 @@ from siard_workflow.core.lob_naming import (
 
 _FILE_ATTR_RE = re.compile(
     rb'((?:file|fileName|href)=["\'])([^"\']+)(["\'])')
+# Samme attributter, for å finne linjene som har dem i en større buffer.
+# Verdien kan ikke gå over et linjeskift — da er treffene de samme som når
+# _FILE_ATTR_RE brukes på én linje om gangen.
+_FILE_ATTR_LINE_RE = re.compile(
+    rb'(?:file|fileName|href)=["\'][^"\'\r\n]+["\']')
+# Uten en av disse (små bokstaver) finnes ingen filreferanse i fila
+_FILE_ATTR_NEEDLES = (b"file=", b"filename=", b"href=")
 _LOB_DIR_RE = re.compile(r"lob\d+", re.IGNORECASE)
 
 # Maks antall per-fil-linjer som logges (omdøpinger, kollisjoner, feil).
@@ -125,6 +134,41 @@ def _patch_xml_line(line: bytes,
     if comment_hit:
         new_line = _append_xml_comment_to_line(new_line, comment_hit[0])
     return new_line
+
+
+def _patch_lines(buf: bytes,
+                 rename_map_bytes: dict[bytes, tuple[bytes, str]]
+                 ) -> tuple[bytes, int]:
+    """
+    Som _patch_xml_line på hver linje i `buf` (hele linjer), men bare linjene
+    som faktisk har en filreferanse blir tatt ut og behandlet.
+    Returnerer (ny buffer, antall endrede linjer).
+    """
+    if b"file" not in buf and b"href" not in buf:
+        return buf, 0
+    parts: list[bytes] = []
+    pos = 0          # alt før pos er skrevet til parts (alltid en linjestart)
+    handled = 0      # treff før dette ligger på en linje som er behandlet
+    changed = 0
+    for m in _FILE_ATTR_LINE_RE.finditer(buf):
+        if m.start() < handled:
+            continue
+        i = buf.rfind(b"\n", pos, m.start())
+        ls = pos if i < 0 else i + 1
+        le = buf.find(b"\n", m.end())
+        le = len(buf) if le < 0 else le + 1
+        handled = le
+        line = buf[ls:le]
+        new_line = _patch_xml_line(line, rename_map_bytes)
+        if new_line is not line and new_line != line:
+            changed += 1
+            parts.append(buf[pos:ls])
+            parts.append(new_line)
+            pos = le
+    if not changed:
+        return buf, 0
+    parts.append(buf[pos:])
+    return b"".join(parts), changed
 
 
 def _worker_count() -> int:
@@ -234,15 +278,25 @@ def _rename_chunk(chunk: list[tuple[Path, str, str]]
 class _PhaseProgress:
     """Trådsikker, tidsstyrt fremdriftsmelding for én fase."""
 
-    def __init__(self, progress, total: int):
+    def __init__(self, progress, total: int, log=None, what: str = ""):
+        """
+        `log(tekst)` får en linje i minuttet («<what>: 42 % …») når den er
+        gitt og totalen teller bytes — så en fase som tar lang tid, også
+        synes i loggfila og ikke bare på fremdriftslinja.
+        """
         self._progress = progress
         self._total    = max(0, int(total))
         self._done     = 0
         self._last     = 0.0
         self._lock     = threading.Lock()
+        self._log      = log
+        self._what     = what
+        self._t0       = time.monotonic()
+        self._last_log = self._t0
         self._progress("phase_progress", done=0, total=self._total)
 
     def add(self, n: int = 1, force: bool = False) -> None:
+        line = None
         with self._lock:
             self._done += n
             now = time.monotonic()
@@ -253,6 +307,16 @@ class _PhaseProgress:
                                done=min(self._done, self._total) if self._total
                                else self._done,
                                total=self._total)
+            if (self._log is not None and self._total
+                    and self._done < self._total
+                    and now - self._last_log >= 60):
+                self._last_log = now
+                line = (f"    {self._what}: "
+                        f"{int(self._done * 100 / self._total)} % — "
+                        f"{fmt.size(self._done)} av {fmt.size(self._total)} lest "
+                        f"({fmt.duration(now - self._t0)} brukt)")
+        if line is not None:
+            self._log(line)
 
 
 class StandardizeExtOperation(BaseOperation):
@@ -620,7 +684,12 @@ class StandardizeExtOperation(BaseOperation):
                 sizes[xf] = 0
         # Største først — gir jevnest utnyttelse av trådene
         xml_sorted = sorted(xml_files, key=lambda p: -sizes[p])
-        pp = _PhaseProgress(progress, sum(sizes.values()))
+        w(f"  Oppdaterer filreferanser i {_fnum(len(xml_files))} tabellfil(er) "
+          f"({fmt.size(sum(sizes.values()))}) — tabeller uten filreferanser "
+          f"leses bare gjennom …", "info")
+        pp = _PhaseProgress(progress, sum(sizes.values()),
+                            log=lambda t: w(t, "info"),
+                            what="Oppdaterer filreferanser")
         lock = threading.Lock()
         n_logged = 0
 
@@ -650,31 +719,67 @@ class StandardizeExtOperation(BaseOperation):
                         rename_map_bytes: dict[bytes, tuple[bytes, str]],
                         w, on_bytes=None) -> int:
         """
-        Patch én tableX.xml-fil linje for linje. Returnerer antall oppdateringer.
-        on_bytes(n) kalles med antall leste bytes for fremdrift (ca. hver 8 MB).
+        Oppdater filreferansene i én tableX.xml. Returnerer antall linjer som
+        ble endret. on_bytes(n) kalles med antall leste bytes for fremdrift.
+
+        Fila leses i biter, og bare linjene som har en filreferanse blir
+        behandlet — resten kopieres uendret. En tabell uten filreferanser
+        leses bare gjennom og skrives ikke på nytt. Resultatet er det samme
+        som å gå linje for linje, men en tabell med hundre millioner korte
+        linjer tar minutter mindre.
         """
+        try:
+            size = xml_file.stat().st_size
+        except OSError:
+            size = 0
+        seen = [0]
+
+        def _read(pos: int) -> None:
+            # may_contain melder posisjon; fremdriften teller leste bytes
+            if on_bytes is not None and pos > seen[0]:
+                on_bytes(pos - seen[0])
+                seen[0] = pos
+
+        try:
+            has_refs = xml_stream.may_contain(
+                xml_file, needles=_FILE_ATTR_NEEDLES, tick=_read)
+        except OSError as exc:
+            w(f"  FEIL patch {xml_file.name}: {exc}", "feil")
+            return 0
+        if not has_refs:
+            if on_bytes is not None and size > seen[0]:
+                on_bytes(size - seen[0])
+            return 0
+
         tmp = xml_file.with_suffix(".tmp_stdext")
         updates = 0
-        pending = 0
-        REPORT  = 8 * 1024 * 1024
         try:
-            with open(xml_file, "rb", buffering=1024 * 1024) as src, \
-                 open(tmp, "wb", buffering=1024 * 1024) as dst:
-                for line in src:
-                    if b"file" in line or b"href" in line:
-                        new_line = _patch_xml_line(line, rename_map_bytes)
-                        if new_line is not line and new_line != line:
-                            updates += 1
-                            line = new_line
-                    dst.write(line)
-                    if on_bytes is not None:
-                        pending += len(line)
-                        if pending >= REPORT:
-                            on_bytes(pending)
-                            pending = 0
-            if on_bytes is not None and pending:
-                on_bytes(pending)
-            tmp.replace(xml_file)
+            with open(xml_file, "rb") as src, open(tmp, "wb") as dst:
+                carry = b""
+                pos = 0
+                while True:
+                    block = src.read(xml_stream.CHUNK_SIZE)
+                    if not block:
+                        break
+                    pos += len(block)
+                    buf = carry + block if carry else block
+                    nl = buf.rfind(b"\n")
+                    if nl < 0:
+                        carry = buf       # linja er ikke ferdig ennå
+                    else:
+                        carry = buf[nl + 1:]
+                        out, n = _patch_lines(buf[:nl + 1], rename_map_bytes)
+                        updates += n
+                        dst.write(out)
+                    _read(pos)
+                if carry:
+                    out, n = _patch_lines(carry, rename_map_bytes)
+                    updates += n
+                    dst.write(out)
+            if updates:
+                replace_file(tmp, xml_file)
+            else:
+                tmp.unlink(missing_ok=True)   # ingenting endret — la fila stå
         except Exception as exc:
             tmp.unlink(missing_ok=True)
             w(f"  FEIL patch {xml_file.name}: {exc}", "feil")

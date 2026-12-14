@@ -19,6 +19,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 from gui.styles import COLORS, FONTS
+from gui import dialog_fit
 
 
 # ── Hjelp: beregn match-prosent ───────────────────────────────────────────────
@@ -230,7 +231,7 @@ class SiardMapperParamDialog(ctk.CTkToplevel):
         self._tooltip_idx = -1
 
         self.title("Berik SIARD-metadata — innstillinger")
-        self.resizable(True, False)
+        self.resizable(True, True)
         self.grab_set()
         self.lift()
         self._build()
@@ -255,9 +256,31 @@ class SiardMapperParamDialog(ctk.CTkToplevel):
                      text_color=COLORS["accent"], anchor="w",
         ).pack(side="left", padx=12, pady=10)
 
-        body = ctk.CTkFrame(self, fg_color="transparent")
-        body.pack(fill="x", padx=0, pady=0)
+        # Knapper — festet nederst og pakket FØR innholdet, så de alltid er
+        # synlige. Innholdet ligger i en rullbar ramme: blir det høyere enn
+        # skjermen (stor skrift, skalert skjerm), ruller det i stedet for å
+        # skyve knappene ut av vinduet.
+        btns = ctk.CTkFrame(self, fg_color="transparent")
+        btns.pack(side="bottom", fill="x", padx=16, pady=(6, 14))
+        btns.grid_columnconfigure((0, 1), weight=1)
+        self._btns = btns
+
+        ctk.CTkButton(btns, text="OK",
+                      fg_color=COLORS["accent"], hover_color=COLORS["accent_dim"], text_color=COLORS["on_accent"],
+                      font=ctk.CTkFont(family=FONTS["mono"], size=11, weight="bold"),
+                      height=34, command=self._ok,
+        ).grid(row=0, column=0, padx=(0, 6), sticky="ew")
+
+        ctk.CTkButton(btns, text="Avbryt",
+                      fg_color=COLORS["btn"], hover_color=COLORS["btn_hover"], text_color=COLORS["btn_text"], border_color=COLORS["btn_border"], border_width=1,
+                      font=ctk.CTkFont(family=FONTS["mono"], size=11),
+                      height=34, command=self.destroy,
+        ).grid(row=0, column=1, sticky="ew")
+
+        body = ctk.CTkScrollableFrame(self, fg_color="transparent", corner_radius=0)
+        body.pack(side="top", fill="both", expand=True, padx=0, pady=0)
         body.grid_columnconfigure(0, weight=1)
+        self._body = body
 
         r = 0
         # ── SIARD-fil ─────────────────────────────────────────────────────────
@@ -408,37 +431,17 @@ class SiardMapperParamDialog(ctk.CTkToplevel):
             text_color=COLORS["yellow"])
         self._write_warn.grid(row=r, column=0, sticky="w", padx=24, pady=(2, 8))
         r += 1
-        self._on_write_mode()
-
-        # ── Knapper ───────────────────────────────────────────────────────────
-        btns = ctk.CTkFrame(body, fg_color="transparent")
-        btns.grid(row=r, column=0, sticky="ew", padx=16, pady=(0, 14))
-        btns.grid_columnconfigure((0, 1), weight=1)
-
-        ctk.CTkButton(btns, text="OK",
-                      fg_color=COLORS["accent"], hover_color=COLORS["accent_dim"], text_color=COLORS["on_accent"],
-                      font=ctk.CTkFont(family=FONTS["mono"], size=11, weight="bold"),
-                      height=34, command=self._ok,
-        ).grid(row=0, column=0, padx=(0, 6), sticky="ew")
-
-        ctk.CTkButton(btns, text="Avbryt",
-                      fg_color=COLORS["btn"], hover_color=COLORS["btn_hover"], text_color=COLORS["btn_text"], border_color=COLORS["btn_border"], border_width=1,
-                      font=ctk.CTkFont(family=FONTS["mono"], size=11),
-                      height=34, command=self.destroy,
-        ).grid(row=0, column=1, sticky="ew")
 
         self.protocol("WM_DELETE_WINDOW", self.destroy)
 
     def _center(self):
-        self.update_idletasks()
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w  = 560
-        h  = self.winfo_reqheight() or 680
-        px, py = self.master.winfo_x(), self.master.winfo_y()
-        pw, ph = self.master.winfo_width(), self.master.winfo_height()
-        x = max(40, min(px + (pw - w) // 2, sw - w - 40))
-        y = max(40, min(py + (ph - h) // 2, sh - h - 60))
-        self.geometry(f"{w}x{h}+{x}+{y}")
+        # Høyden måles med advarselen synlig (den vises når «direkte» velges),
+        # klemmes til skjermen og regnes i logiske piksler — se gui/dialog_fit.py.
+        self._write_warn.grid()
+        dialog_fit.fit_to_content(self, 580, scroll=self._body, parent=self.master,
+                                  min_height=320, wide=(self._btns,),
+                                  min_w=460, min_h=320)
+        self._on_write_mode()
 
     # ── SIARD-velger og oppdatering ───────────────────────────────────────────
 

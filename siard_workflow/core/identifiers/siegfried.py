@@ -456,8 +456,10 @@ class SiegfriedIdentifier:
         - Cache-update beskyttes av lock.
         - Etter hver fullført batch kalles progress_cb(done, total).
         """
-        # Ren str-konvertering — ingen syscalls per fil
-        abs_paths = [str(Path(f)) for f in files if f]
+        # Ren str-konvertering — ingen syscalls per fil. En tekststi brukes som
+        # den er (kalleren har dannet den med pathlib): en ny kopi per fil er
+        # merkbart minne ved millioner av filer.
+        abs_paths = [f if type(f) is str else str(Path(f)) for f in files if f]
         if not abs_paths:
             return
 

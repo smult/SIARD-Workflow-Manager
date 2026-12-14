@@ -65,6 +65,28 @@ def failure_counts(results: dict) -> "tuple[int, int]":
     return failed, kept
 
 
+# Stegene som fører opp tabellfiler de ikke fikk behandlet, med navnet som
+# brukes i rapporten
+UNCHECKED_TABLE_STEPS = {
+    "xml_cleaner": "XML-renseren",
+    "blob_convert": "BLOB-konverteringen",
+}
+
+
+def unchecked_tables(results: dict) -> list:
+    """
+    Tabellfiler XML-renseren eller BLOB-konverteringen ikke fikk behandlet
+    fullt ut (lesefeil, for lite minne), som «sti: hva som ikke ble gjort».
+    """
+    out: list = []
+    for op_id in UNCHECKED_TABLE_STEPS:
+        d = (results or {}).get(op_id)
+        items = d.get("tables_unchecked") if isinstance(d, dict) else None
+        if isinstance(items, list):
+            out.extend(str(i) for i in items)
+    return out
+
+
 def data_loss_notes(results: dict) -> list:
     """
     Korte setninger om data som mangler i resultatet fordi operatøren valgte å
@@ -123,7 +145,8 @@ def _size_text(path: str) -> str:
 
 def overall_status(step_results: list, *, aborted: bool = False, held: int = 0,
                    failed_files: int = 0,
-                   data_loss: "list | None" = None) -> "tuple[str, str]":
+                   data_loss: "list | None" = None,
+                   unchecked: "list | None" = None) -> "tuple[str, str]":
     """(nivå, tekst) for kjøringen samlet."""
     n_fail = sum(1 for s in step_results
                  if not s.get("skipped") and s.get("success") is False
@@ -138,9 +161,16 @@ def overall_status(step_results: list, *, aborted: bool = False, held: int = 0,
     if data_loss:
         return "error", ("FULLFØRT MED DATATAP — " + "; ".join(data_loss)
                          + " (operatøren valgte å fortsette)")
-    if failed_files:
-        return "warn", (f"FULLFØRT MED AVVIK — {fmt.num(failed_files)} fil(er) kunne "
-                        f"ikke konverteres og bør følges opp")
+    if failed_files or unchecked:
+        parts = []
+        if failed_files:
+            parts.append(f"{fmt.num(failed_files)} fil(er) kunne ikke konverteres")
+        if unchecked:
+            parts.append(f"{fmt.num(len(unchecked))} tabellfil(er) ble ikke "
+                         f"fullstendig behandlet")
+        return "warn", ("FULLFØRT MED AVVIK — " + " og ".join(parts)
+                        + (" og bør følges opp" if len(parts) == 1
+                           else "; begge deler bør følges opp"))
     return "success", "FULLFØRT uten feil"
 
 
@@ -150,14 +180,18 @@ def build_run_summary(step_results: list, *, total_s: float, wait_s: float = 0.0
                       outputs: "list | None" = None, failed_files: int = 0,
                       kept_files: int = 0, held: int = 0,
                       aborted: bool = False,
-                      data_loss: "list | None" = None) -> list:
+                      data_loss: "list | None" = None,
+                      unchecked: "list | None" = None) -> list:
     """Linjene i sluttsammendraget som [(nivå, tekst)]."""
     lines: list = [("info", "=" * 56), ("step", "SAMMENDRAG")]
     lvl, text = overall_status(step_results, aborted=aborted, held=held,
-                               failed_files=failed_files, data_loss=data_loss)
+                               failed_files=failed_files, data_loss=data_loss,
+                               unchecked=unchecked)
     lines.append((lvl, f"  Resultat:  {text}"))
     for note in (data_loss or []):
         lines.append(("error", f"  DATATAP:   {note}"))
+    for note in (unchecked or []):
+        lines.append(("warn", f"  AVVIK:     tabellfil ikke fullstendig behandlet — {note}"))
     tid = fmt.duration(total_s)
     if wait_s >= 60:
         tid += (f"  (herav {fmt.duration(wait_s)} venting på svar; "
