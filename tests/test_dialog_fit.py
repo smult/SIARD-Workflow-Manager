@@ -108,6 +108,13 @@ def test_helper(root) -> None:
     left, top, right, bottom = dialog_fit.work_area(root)
     _ok(right - left > 600 and bottom - top > 400,
         f"arbeidsområdet leses ({right - left}×{bottom - top} fysiske piksler)")
+    # Feil i 1.5.5: work_area() satte restype på den DELTE ctypes.windll.user32.
+    # customtkinter fikk da hele 64-bit-håndtaket fra samme funksjon, og med et
+    # skjermhåndtak over 31 bit krasjet opprettelsen av neste vindu.
+    import ctypes
+    shared = ctypes.windll.user32.MonitorFromWindow
+    _ok(shared.restype is ctypes.c_int and shared.argtypes is None,
+        "work_area() endrer ikke den delte Windows-funksjonen customtkinter bruker")
     for scale in (1.0, 1.5):
         _scaled(scale)
         win = ctk.CTkToplevel(root)

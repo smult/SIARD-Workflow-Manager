@@ -41,7 +41,10 @@ _CONFIG_DEFAULTS: dict = {
     "av_timeout":       300,         # sekunder maks skanning
     "max_workers":      4,           # parallelle LO-instanser
     "lo_batch_size":    50,          # filer per batch
-    "lo_timeout":       300,         # sekunder per batch
+    "lo_timeout":       300,         # sekunder LibreOffice kan stå stille (ingen CPU/ny PDF) før den avbrytes
+    "lo_large_file_mb": 20,          # filer fra denne størrelsen konverteres til slutt, én per LibreOffice (0 = av)
+    "lo_max_active_min": 0,          # tak i minutter selv om LibreOffice arbeider (0 = ingen grense)
+    "lo_block_external": True,       # hindre LibreOffice i å hente lenket innhold fra nett/filservere
     "lo_convertible": [              # filformater som konverteres til PDF/A
         "doc", "docx", "dot", "dotx",
         "odt", "ott", "odg",

@@ -21,6 +21,7 @@ To problemer som håndteres her
 """
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -65,7 +66,118 @@ def prepare_profile(profile_dir: Path) -> Path:
     if not profile_reuse_ok() and profile_dir.exists():
         shutil.rmtree(profile_dir, ignore_errors=True)
     profile_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        apply_network_policy(profile_dir)
+    except Exception:
+        pass
     return profile_dir
+
+
+# ── Eksterne oppslag ─────────────────────────────────────────────────────────
+#
+# LibreOffice henter lenket innhold (bilder o.l.) mens dokumentet konverteres.
+# Målt 2026-12-16 (LibreOffice 26.2, syntetiske filer):
+#   • server som tar imot forbindelsen, men aldri svarer: .doc hang på ubestemt
+#     tid, .docx ga opp etter ca. 10 s per lenke
+#   • adresse som ikke svarer: ca. 10–20 s per HTTP-lenke, 47 s per UNC-lenke
+# I tillegg er det uønsket at arkivmateriale kontakter servere under
+# konvertering (sporingsbilder i e-post, interne servernavn i oppslag).
+#
+# Med «blokker» (standard) skrives to ting i profilen:
+#   1. BlockUntrustedRefererLinks — lenker fra dokumenter hentes ikke. Virker
+#      for .docx (HTTP og UNC); for .doc bare delvis (UNC: 26 s i stedet for 47).
+#   2. Manuell proxy mot en lokal port som avviser alt — HTTP/HTTPS-oppslag
+#     feiler da med en gang, uansett format (også .doc-hengen over).
+# Det som ikke kan stanses her (UNC-lenker i .doc), fanges av vaktposten.
+
+_sink_lock = threading.Lock()
+_sink_sock = None
+
+_POLICY_ITEM = re.compile(
+    r'<item oor:path="/org\.openoffice\.(?:Office\.Common/Security/Scripting|Inet/Settings)">'
+    r'<prop oor:name="(?:BlockUntrustedRefererLinks|ooInet(?:ProxyType|HTTPProxyName|'
+    r'HTTPProxyPort|HTTPSProxyName|HTTPSProxyPort|NoProxy))" oor:op="fuse">'
+    r'(?:<value>[^<]*</value>|<value/>)</prop></item>[ \t]*\r?\n?')
+
+_XCU_HEAD = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+             '<oor:items xmlns:oor="http://openoffice.org/2001/registry" '
+             'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
+             'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">\n')
+_XCU_TAIL = '</oor:items>'
+
+
+def sink_port() -> int:
+    """
+    Lokal port som avviser alle forbindelser: bundet av programmet, men lytter
+    ikke. Ingen andre kan ta porten så lenge programmet kjører, og et oppslag
+    dit får «avvist» med en gang (i stedet for å vente på en død server).
+    """
+    global _sink_sock
+    with _sink_lock:
+        if _sink_sock is None:
+            import socket
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            _sink_sock = s
+        return int(_sink_sock.getsockname()[1])
+
+
+def block_external() -> bool:
+    """Skal LibreOffice hindres i å hente lenket innhold? (config, standard ja)"""
+    try:
+        from settings import get_config
+        return bool(get_config("lo_block_external", True))
+    except Exception:
+        return True
+
+
+def max_active_seconds() -> float:
+    """Tak for én LibreOffice-kjøring som fortsatt arbeider (0 = ingen grense)."""
+    try:
+        from settings import get_config
+        return max(0.0, float(get_config("lo_max_active_min", 0) or 0) * 60)
+    except Exception:
+        return 0.0
+
+
+def _policy_items(port: int) -> str:
+    def item(path: str, name: str, value) -> str:
+        return (f'<item oor:path="{path}"><prop oor:name="{name}" oor:op="fuse">'
+                f'<value>{value}</value></prop></item>\n')
+    inet = "/org.openoffice.Inet/Settings"
+    return (item("/org.openoffice.Office.Common/Security/Scripting",
+                 "BlockUntrustedRefererLinks", "true")
+            + item(inet, "ooInetProxyType", 2)
+            + item(inet, "ooInetHTTPProxyName", "127.0.0.1")
+            + item(inet, "ooInetHTTPProxyPort", port)
+            + item(inet, "ooInetHTTPSProxyName", "127.0.0.1")
+            + item(inet, "ooInetHTTPSProxyPort", port)
+            + item(inet, "ooInetNoProxy", ""))
+
+
+def apply_network_policy(profile_dir: Path, block: "bool | None" = None) -> bool:
+    """
+    Skriv (eller fjern) innstillingene som hindrer eksterne oppslag i
+    profilens registrymodifications.xcu. Andre innstillinger i fila røres ikke.
+    Returnerer True når blokkering er skrevet.
+    """
+    if block is None:
+        block = block_external()
+    f = Path(profile_dir) / "user" / "registrymodifications.xcu"
+    items = _policy_items(sink_port()) if block else ""
+    if f.exists():
+        old = f.read_text("utf-8", errors="replace")
+        body = _POLICY_ITEM.sub("", old)
+        if items:
+            cut = body.rfind(_XCU_TAIL)
+            body = (body[:cut] + items + body[cut:] if cut >= 0
+                    else _XCU_HEAD + items + _XCU_TAIL + "\n")
+        if body != old:
+            f.write_text(body, "utf-8")
+    elif items:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(_XCU_HEAD + items + _XCU_TAIL + "\n", "utf-8")
+    return bool(items)
 
 
 def kill_tree(proc) -> None:
@@ -97,12 +209,64 @@ def run_lo(cmd: list[str], timeout: float) -> "tuple[int | None, bytes, bytes, b
         return None, out or b"", err or b"", True
 
 
+def run_lo_watched(cmd: list[str], idle_limit: float, stop=None, note=None,
+                   tag: str = ""):
+    """
+    Kjør LibreOffice med aktivitetsvakt (core/lo_watchdog.py): prosessen
+    avbrytes bare når den har stått stille — ingen CPU-bruk, ingen lesing/
+    skriving — i `idle_limit` sekunder. En LibreOffice som arbeider, får
+    fortsette (store dokumenter kan trenge mange minutter).
+
+    Returnerer (returkode, stdout, stderr, vaktresultat). Vaktresultatet er
+    None når prosessen avsluttet av seg selv, ellers et WatchResult med
+    årsak (`.message` starter med «Tidsavbrudd»).
+    """
+    from siard_workflow.core.lo_watchdog import watch_process
+    kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+                    **hidden_kwargs()}
+    if sys.platform != "win32":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    state: dict = {"res": None}
+
+    def _watch() -> None:
+        try:
+            res = watch_process(
+                proc, idle_limit=idle_limit, grace=0, legacy_deadline=idle_limit,
+                ceiling=max_active_seconds(), stop=stop, note=note, tag=tag,
+                ignore_ports=(sink_port(),))
+            if res.aborted:
+                state["res"] = res
+                kill_tree(proc)
+        except Exception:
+            # Vakten selv feilet: fall tilbake til en ren tidsgrense
+            try:
+                proc.wait(timeout=idle_limit)
+            except subprocess.TimeoutExpired:
+                from siard_workflow.core.lo_watchdog import WatchResult
+                state["res"] = WatchResult(
+                    "deadline", f"Tidsavbrudd (>{int(idle_limit)}s)",
+                    float(idle_limit), 0.0, "")
+                kill_tree(proc)
+
+    t = threading.Thread(target=_watch, daemon=True)
+    t.start()
+    try:
+        out, err = proc.communicate()
+    except Exception:
+        kill_tree(proc)
+        out, err = b"", b""
+    t.join(timeout=5)
+    return proc.returncode, out or b"", err or b"", state["res"]
+
+
 def convert(lo_bin: str, src: Path, out_dir: Path, filter_str: str,
             profile_dir: Path, timeout: float,
             infilter: "str | None" = None) -> "tuple[bool, str]":
     """
     Konverter én fil. (True, "") når `out_dir/<stem>.<endelse>` ble laget,
-    ellers (False, feilmelding).
+    ellers (False, feilmelding). `timeout` er hvor lenge LibreOffice kan stå
+    STILLE før den avbrytes — ikke en grense for hvor lenge den kan arbeide.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -113,15 +277,24 @@ def convert(lo_bin: str, src: Path, out_dir: Path, filter_str: str,
         cmd.append(f"--infilter={infilter}")
     cmd += ["--convert-to", filter_str, "--outdir", str(out_dir), str(src)]
     try:
-        rc, out, err, timed_out = run_lo(cmd, timeout)
+        rc, out, err, watch = run_lo_watched(cmd, timeout)
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
     target_ext = filter_str.split(":", 1)[0]
     result = out_dir / f"{Path(src).stem}.{target_ext}"
-    if result.exists() and result.stat().st_size > 0:
+    # Utfil + stillstand = LibreOffice ble hengende ETTER at fila var skrevet
+    # (godtas, som før). Avbrutt mens den arbeidet (tak/stopp): fila kan være
+    # halvskrevet og brukes ikke.
+    mid_work = watch is not None and watch.status in ("ceiling", "stopped")
+    if not mid_work and result.exists() and result.stat().st_size > 0:
         return True, ""
-    if timed_out:
-        return False, f"tidsavbrudd etter {int(timeout)} s"
+    if watch is not None:
+        if mid_work:
+            try:
+                result.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False, watch.message
     msg = (err or out).decode("utf-8", "replace").strip()
     return False, msg or f"ingen utfil (returkode {rc})"
 

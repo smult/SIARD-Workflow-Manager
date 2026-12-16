@@ -2611,6 +2611,10 @@ class BlobConvertOperation(BaseOperation):
         "gs_allow_jpeg":        False,
     }
 
+    # Så lenge kan LibreOffice stå stille (ingen CPU-bruk, ingen ny PDF) midt i
+    # en batch før batchen avbrytes og fila den sto på, kjøres alene til slutt.
+    _LO_BATCH_IDLE = 30
+
     @staticmethod
     def _user_stopped() -> bool:
         """Overstyres i run() — stoppet brukeren kjøringen?"""
@@ -4879,14 +4883,81 @@ class BlobConvertOperation(BaseOperation):
         def _lo_profile_url(profile_dir: Path) -> str:
             return profile_dir.as_uri()
 
+        # ── Vaktpost (core/lo_watchdog.py) ───────────────────────────────────
+        # LibreOffice avbrytes bare når den står STILLE (ingen CPU-bruk, ingen
+        # lesing/skriving, ingen ny PDF) — ikke fordi en stor fil tar tid.
+        # Filer fra `lo_large_file_mb` holdes utenfor batchene og kjøres til
+        # slutt, én per LibreOffice. Det samme gjelder fila LibreOffice sto
+        # stille på da en batch ble avbrutt (i stedet for å halvere batchen
+        # gjentatte ganger rundt samme fil).
+        from siard_workflow.core import lo_runner as _lo_runner
+        from siard_workflow.core.lo_watchdog import watch_process as _watch_lo
+        import time as _time_wd
+        _lo_ceiling = _lo_runner.max_active_seconds()
+        _lo_block   = _lo_runner.block_external()
+        _lo_ignore  = (_lo_runner.sink_port(),) if _lo_block else ()
+        _lo_alive   = [_time_wd.monotonic()]    # siste aktivitet i en LO-prosess
+
+        def _lo_touch() -> None:
+            _lo_alive[0] = _time_wd.monotonic()
+
+        try:
+            from settings import get_config as _get_cfg_lo
+            _large_mb = max(0, int(_get_cfg_lo("lo_large_file_mb", 20) or 0))
+        except Exception:
+            _large_mb = 20
+        _large_bytes = _large_mb * 1024 * 1024
+        iso_lock: threading.Lock = threading.Lock()
+        iso_large: list = []        # store filer
+        iso_hung:  list = []        # filer LibreOffice sto stille på
+        _iso_seen: set = set()      # zip-stier som alt er satt til side
+        _iso_phase = [False]        # True når «alene»-rundene kjører
+
+        def _defer_large(items: list) -> list:
+            """Ta store filer ut av en batch — de kjøres alene til slutt."""
+            if not _large_bytes or _iso_phase[0]:
+                return items
+            keep = []
+            for it in items:
+                try:
+                    big = (extract_dir / it[1]).stat().st_size >= _large_bytes
+                except OSError:
+                    big = False
+                if big:
+                    with iso_lock:
+                        if it[1] not in _iso_seen:      # aldri to ganger
+                            _iso_seen.add(it[1])
+                            iso_large.append(it)
+                else:
+                    keep.append(it)
+            return keep
+
+        def _set_aside_hung(orig, zip_sti: str) -> None:
+            with iso_lock:
+                if zip_sti in _iso_seen:
+                    return
+                _iso_seen.add(zip_sti)
+                iso_hung.append(orig)
+            w(f"    {PurePosixPath(zip_sti).name}: LibreOffice sto stille på denne "
+              f"fila — kjøres alene til slutt", "info")
+
+        if _lo_block:
+            w("  Lenket innhold (bilder o.l. på nett/filservere) hentes ikke "
+              "under konverteringen", "info")
+        if _large_bytes:
+            w(f"  Filer fra {_large_mb} MB konverteres til slutt, én per "
+              f"LibreOffice", "info")
+
         def _run_lo_chunk(items: list, batch_tag: str,
                           profile_dir: Path, timeout: int,
                           work_root: Path,
-                          activity_timeout: int = 30) -> tuple[bool, str, list[tuple[Path,str,str,str]]]:
+                          activity_timeout: "int | None" = None) -> tuple[bool, str, list[tuple[Path,str,str,str]], bool]:
             """
-            Kjør LO på en liste filer. Returnerer (lo_ok, lo_err, input_map).
+            Kjør LO på en liste filer. Returnerer (lo_ok, lo_err, input_map, hang).
             input_map = [(batch_file, zip_sti, ext, mime), ...]
-            activity_timeout: sekunder uten ny PDF før LO stoppes (vaktposten).
+            activity_timeout: sekunder LibreOffice kan stå stille (ingen CPU-
+            bruk, ingen ny PDF) før den stoppes (vaktposten).
+            hang: True når vaktposten avbrøt LibreOffice.
             """
             out_dir = work_root / "out"
             work_root.mkdir(exist_ok=True)
@@ -4911,8 +4982,9 @@ class BlobConvertOperation(BaseOperation):
                     w(f"    Kopi feilet {zip_sti}: {exc}", "feil")
 
             if not input_map:
-                return True, "", []
+                return True, "", [], False
 
+            _hung = [False]
             from siard_workflow.core.lo_runner import prepare_profile as _prep
             _prep(profile_dir)      # ny profil per kall hvis gjenbruk henger
             cmd = [
@@ -4945,14 +5017,16 @@ class BlobConvertOperation(BaseOperation):
 
             def _run_with_timeout(c, t) -> tuple[bool, str]:
                 """
-                Kjør LO med aktivitets-watchdog.
-                Garanterer retur innen ACTIVITY_TIMEOUT + 2s etter siste PDF.
+                Kjør LO med aktivitetsvakt (core/lo_watchdog.py). Retur når
+                LibreOffice er ferdig, eller når den har stått stille i
+                ACTIVITY_TIMEOUT sekunder. `t` brukes bare som frist når
+                aktivitet ikke kan måles (psutil mangler).
                 Reader-tråder er daemon og avsluttes automatisk ved prosess-kill.
                 """
-                import time as _time
-
-                ACTIVITY_TIMEOUT = activity_timeout   # sekunder uten ny PDF → kill
-                STARTUP_GRACE    = 15   # sekunder før watchdog aktiveres
+                # sekunder stille → kill
+                ACTIVITY_TIMEOUT = activity_timeout or self._LO_BATCH_IDLE
+                STARTUP_GRACE    = min(15, ACTIVITY_TIMEOUT)
+                _hung[0] = False
 
                 stdout_buf: list[str] = []
                 stderr_buf: list[str] = []
@@ -5006,43 +5080,41 @@ class BlobConvertOperation(BaseOperation):
                     t_out.start()
                     t_err.start()
 
-                    start_time    = _time.monotonic()
-                    deadline      = start_time + t
-                    last_activity = start_time
-                    last_pdf_n    = _pdf_count()
+                    res = _watch_lo(
+                        p, idle_limit=ACTIVITY_TIMEOUT, count_outputs=_pdf_count,
+                        ceiling=_lo_ceiling, grace=STARTUP_GRACE,
+                        legacy_deadline=t, stop=stop_ev.is_set, note=w,
+                        touch=_lo_touch, tag=batch_tag, ignore_ports=_lo_ignore)
 
-                    while _time.monotonic() < deadline:
-                        if p.poll() is not None:
-                            # LO ferdig — vent maks 1s på reader-tråder
-                            t_out.join(timeout=1)
-                            t_err.join(timeout=1)
-                            ok  = p.returncode == 0
-                            err = _lo_err_text("".join(stderr_buf)
-                                               or "".join(stdout_buf))
-                            return ok, ("" if ok else err[:300])
+                    if res.status == "exited":
+                        # LO ferdig — vent maks 1s på reader-tråder
+                        t_out.join(timeout=1)
+                        t_err.join(timeout=1)
+                        ok  = p.returncode == 0
+                        err = _lo_err_text("".join(stderr_buf)
+                                           or "".join(stdout_buf))
+                        return ok, ("" if ok else err[:300])
+                    if res.status == "stopped":
+                        return False, "Stoppet"
 
-                        _time.sleep(0.25)
-
-                        n = _pdf_count()
-                        if n != last_pdf_n:
-                            last_pdf_n    = n
-                            last_activity = _time.monotonic()
-
-                        elapsed = _time.monotonic() - start_time
-                        if elapsed >= STARTUP_GRACE:
-                            idle = _time.monotonic() - last_activity
-                            if idle >= ACTIVITY_TIMEOUT:
-                                try:
-                                    filer = [f.name for f, _, _, _ in input_map]
-                                    filer_str = ", ".join(str(f) for f in filer)
-                                except Exception:
-                                    filer_str = "(ukjent)"
-                                msg = (f"Ingen aktivitet på {ACTIVITY_TIMEOUT}s — avbrutt. "
-                                       f"Filer: {filer_str}")
-                                w(f"  [VAKTPOST] {msg}", "warn")
-                                return False, msg
-
-                    return False, f"Tidsavbrudd (>{t}s)"
+                    # Vaktposten avbrøt: LibreOffice sto stille (eller taket nådd)
+                    _hung[0] = True
+                    msg = res.message
+                    try:
+                        if len(input_map) == 1:
+                            f0, z0 = input_map[0][0], input_map[0][1]
+                            sz = f0.stat().st_size
+                            msg += ". Filstørrelse " + (
+                                f"{sz / (1024 * 1024):.1f}".replace(".", ",") + " MB"
+                                if sz >= 1024 * 1024 else f"{max(1, sz // 1024)} kB")
+                            where = PurePosixPath(z0).name
+                        else:
+                            where = (f"{len(input_map)} filer i batchen, "
+                                     f"{_pdf_count()} ferdige")
+                    except Exception:
+                        where = "(ukjent)"
+                    w(f"  [VAKTPOST] {batch_tag}: {msg}. Filer: {where}", "warn")
+                    return False, msg
 
                 except Exception as exc:
                     return False, str(exc)
@@ -5060,11 +5132,12 @@ class BlobConvertOperation(BaseOperation):
                 # Korrupt profil — reset og ett nytt forsøk
                 shutil.rmtree(profile_dir, ignore_errors=True)
                 profile_dir.mkdir(exist_ok=True)
+                _prep(profile_dir)      # innstillingene mot eksterne oppslag
                 lo_ok, lo_err = _run_with_timeout(cmd, timeout)
                 if lo_ok:
                     w("  OK etter profil-tilbakestilling", "ok")
 
-            return lo_ok, lo_err, input_map
+            return lo_ok, lo_err, input_map, _hung[0]
 
         def _process_file_result(
                 batch_file: Path, zip_sti: str, ext: str,
@@ -5236,11 +5309,18 @@ class BlobConvertOperation(BaseOperation):
             """
             Kjør én batch. Vellykkede filer flyttes til PDF/A umiddelbart.
             Returnerer liste av items som ikke ble konvertert (for retry).
+            Store filer tas ut først (kjøres alene til slutt).
             """
-            lo_ok, lo_err, input_map = _run_lo_chunk(
+            items = _defer_large(items)
+            if not items:
+                return []
+            lo_ok, lo_err, input_map, hung = _run_lo_chunk(
                 items, batch_tag, profile_dir, timeout, work_root)
 
             failed_items = []
+            # LibreOffice tar filene i rekkefølge: den første uten PDF er den
+            # som den sto stille på da vaktposten avbrøt.
+            suspect = hung and len(input_map) > 1
             for batch_file, zip_sti, ext, mime in input_map:
                 if stop_ev.is_set():
                     break
@@ -5252,7 +5332,10 @@ class BlobConvertOperation(BaseOperation):
                 else:
                     # Ikke marker som feilet ennå — legg i retry-liste
                     orig = next((it for it in items if it[1] == zip_sti), None)
-                    if orig:
+                    if orig and suspect:
+                        suspect = False
+                        _set_aside_hung(orig, zip_sti)
+                    elif orig:
                         failed_items.append(orig)
 
             shutil.rmtree(work_root, ignore_errors=True)
@@ -5318,10 +5401,13 @@ class BlobConvertOperation(BaseOperation):
                     _time_mod.sleep(60)
                     if _hb_stop.is_set():
                         break
-                    elapsed = _time_mod.monotonic() - _last_report[0]
+                    # Aktivitet i en LibreOffice-prosess (CPU-bruk, ny PDF) er
+                    # fremgang selv om ingen batch er ferdig (store dokumenter)
+                    elapsed = _time_mod.monotonic() - max(_last_report[0],
+                                                           _lo_alive[0])
                     done_now = sum(1 for f in fs if f.done())
                     pending  = sum(1 for f in fs if not f.done())
-                    if done_now == _last_done[0]:
+                    if done_now == _last_done[0] and elapsed >= 55:
                         w(f"  [HJERTESLAG] {done_now}/{len(fs)} ferdig, "
                           f"{pending} venter, ingen fremgang siste {elapsed:.0f}s", "warn")
 
@@ -5355,7 +5441,7 @@ class BlobConvertOperation(BaseOperation):
                                 f.cancel()
                             _hb_stop.set()
                             break
-                    else:
+                    elif done_now != _last_done[0]:
                         _last_done[0]   = done_now
                         _last_report[0] = _time_mod.monotonic()
 
@@ -5387,14 +5473,19 @@ class BlobConvertOperation(BaseOperation):
         # halveres størrelsen (… → 1). Slik isoleres den/de problematiske filene
         # gradvis, mens de øvrige filene fortsatt konverteres i effektive batcher.
         # Kun i siste runde (størrelse 1) markeres gjenværende filer som feilet.
-        if retry_list and not stop_ev.is_set():
+        if (retry_list or iso_large or iso_hung) and not stop_ev.is_set():
+            # Brukes bare som frist når aktivitet ikke kan måles (psutil mangler)
             retry_timeout = min(60, self.params["lo_timeout"])
-            # Siste runde: inntil 180 s per fil (eller lo_timeout om den er kortere)
-            final_timeout = max(retry_timeout, min(180, self.params["lo_timeout"]))
+            # Siste runde og filer som kjøres alene: LibreOffice avbrytes først
+            # når den har stått helt stille så lenge (innstillingen «Maks
+            # ventetid uten aktivitet»). Arbeider den, får den fortsette.
+            final_timeout = max(self._LO_BATCH_IDLE, self.params["lo_timeout"])
             converted_before = stats.get("converted", 0)
             total_retry = len(retry_list)
 
-            def _run_retry_round(items: list, size: int, final: bool) -> list:
+            def _run_retry_round(items: list, size: int, final: bool,
+                                 workers: "int | None" = None,
+                                 tag: str = "retry") -> list:
                 """Kjør `items` i batcher à `size` parallelt. Returner filer som
                 FORTSATT feilet. final=True → marker gjenværende som endelig
                 feilet (stats['failed'] + err_log); ellers samles de til ny runde."""
@@ -5406,6 +5497,9 @@ class BlobConvertOperation(BaseOperation):
                 def _run_rb(rb_args):
                     rb_idx, rb_items = rb_args
                     local_failed: list = []
+                    rb_items = _defer_large(rb_items)   # store filer: alene til slutt
+                    if not rb_items:
+                        return
                     if stop_ev.is_set():
                         with still_lock:
                             still.extend(rb_items)
@@ -5428,17 +5522,18 @@ class BlobConvertOperation(BaseOperation):
                         except _qr.Empty:
                             continue
                     try:
-                        retry_root = lo_run_root / f"retry_s{size}_b{rb_idx}"
-                        # Siste runde (én fil per kjøring): «ingen ny PDF» betyr bare
-                        # at fila ikke er ferdig — store RTF-er kan trenge mer enn
-                        # 30 s. Gi hele fristen før den regnes som feilet.
-                        lo_ok, lo_err, input_map = _run_lo_chunk(
-                            rb_items, f"retry_s{size}_b{rb_idx}", rb_profile,
+                        retry_root = lo_run_root / f"{tag}_s{size}_b{rb_idx}"
+                        # Siste runde (én fil per kjøring): fila regnes først som
+                        # feilet når LibreOffice har stått stille i hele fristen.
+                        lo_ok, lo_err, input_map, hung = _run_lo_chunk(
+                            rb_items, f"{tag}_s{size}_b{rb_idx}", rb_profile,
                             final_timeout if final else retry_timeout, retry_root,
-                            activity_timeout=final_timeout if final else 30)
+                            activity_timeout=(final_timeout if final
+                                              else self._LO_BATCH_IDLE))
                         expected = {zip_sti: (ext, mime)
                                     for _, zip_sti, ext, mime in rb_items}
                         processed: set = set()
+                        suspect = hung and not final and len(input_map) > 1
                         for batch_file, zip_sti, ext, mime in input_map:
                             if stop_ev.is_set():
                                 break
@@ -5457,7 +5552,10 @@ class BlobConvertOperation(BaseOperation):
                             else:
                                 orig = next((it for it in rb_items
                                              if it[1] == zip_sti), None)
-                                if orig:
+                                if orig and suspect:
+                                    suspect = False
+                                    _set_aside_hung(orig, zip_sti)
+                                elif orig:
                                     local_failed.append(orig)
                         # Filer som ikke kom med i input_map (staging/kopi feilet)
                         for zip_sti, (ext, mime) in expected.items():
@@ -5495,7 +5593,7 @@ class BlobConvertOperation(BaseOperation):
                             still.extend(local_failed)
 
                 with concurrent.futures.ThreadPoolExecutor(
-                        max_workers=max_w) as rpool:
+                        max_workers=max(1, workers or max_w)) as rpool:
                     list(rpool.map(_run_rb, enumerate(rbatches)))
                 return still
 
@@ -5507,16 +5605,61 @@ class BlobConvertOperation(BaseOperation):
                 round_no += 1
                 w(f"  Nytt forsøk (runde {round_no}): {len(pending)} filer i "
                   f"batcher à {size}, {max_w} worker(e) "
-                  + (f"(siste runde: inntil {final_timeout} s per fil) ..." if final
-                     else f"(timeout {retry_timeout}s, 30 s uten ny PDF) ..."), "info")
+                  + (f"(siste runde: avbrytes først etter {final_timeout} s "
+                     f"uten aktivitet) ..." if final
+                     else f"({self._LO_BATCH_IDLE} s uten aktivitet → fila "
+                          f"kjøres alene til slutt) ..."),
+                  "info")
                 pending = _run_retry_round(pending, size, final)
                 if final:
                     break
                 size = max(1, size // 2)
 
-            retry_ok = stats.get("converted", 0) - converted_before
-            w(f"  Nytt forsøk ferdig: {retry_ok}/{total_retry} konvertert "
-              f"i {round_no} runde(r)", "info")
+            if total_retry:
+                retry_ok = stats.get("converted", 0) - converted_before
+                w(f"  Nytt forsøk ferdig: {retry_ok}/{total_retry} konvertert "
+                  f"i {round_no} runde(r)", "info")
+
+            # ── Filer som kjøres alene: én fil per LibreOffice ───────────────
+            # Ingen tidsgrense så lenge LibreOffice arbeider — bare stillstand
+            # i `final_timeout` sekunder (eller taket «Maks tid per fil»)
+            # avbryter. Feiler fila her, er det endelig.
+            _iso_phase[0] = True
+            if iso_hung and not stop_ev.is_set():
+                _n_before = stats.get("converted", 0)
+                _hung_now = list(iso_hung)
+                w(f"  {len(_hung_now)} fil(er) som LibreOffice sto stille på, "
+                  f"kjøres nå alene (avbrytes først etter {final_timeout} s "
+                  f"uten aktivitet) ...", "info")
+                _run_retry_round(_hung_now, 1, True, tag="alene")
+                w(f"  Kjørt alene: {stats.get('converted', 0) - _n_before}/"
+                  f"{len(_hung_now)} konvertert", "info")
+            if iso_large and not stop_ev.is_set():
+                _n_before = stats.get("converted", 0)
+
+                def _size_of(it) -> int:
+                    try:
+                        return (extract_dir / it[1]).stat().st_size
+                    except OSError:
+                        return 0
+                _large_now = sorted(iso_large, key=_size_of)   # minste først
+                # Store dokumenter kan trenge et par GB hver
+                try:
+                    from siard_workflow.core import sysmem as _sysmem
+                    _avail = _sysmem.available_memory_bytes() or 0
+                except Exception:
+                    _avail = 0
+                large_w = max(1, min(max_w, 4))
+                if _avail:
+                    large_w = max(1, min(large_w, int(_avail // (3 * 1024 ** 3))))
+                w(f"  {len(_large_now)} stor(e) fil(er) (fra {_large_mb} MB) "
+                  f"konverteres nå én per LibreOffice, {large_w} om gangen. "
+                  f"Ingen tidsgrense så lenge LibreOffice arbeider"
+                  + (f" (tak: {int(_lo_ceiling // 60)} min)" if _lo_ceiling else "")
+                  + " ...", "info")
+                _run_retry_round(_large_now, 1, True, workers=large_w, tag="stor")
+                w(f"  Store filer: {stats.get('converted', 0) - _n_before}/"
+                  f"{len(_large_now)} konvertert", "info")
 
         # Rydd profiler ved slutten
         shutil.rmtree(profiles_root, ignore_errors=True)

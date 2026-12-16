@@ -313,7 +313,15 @@ class SettingsDialog(ctk.CTkToplevel):
                      ).grid(row=r, column=1, padx=12, pady=6, sticky="e")
         r += 1
 
-        _rad("Tidsavbrudd per batch (s)", "lo_timeout", "int", r, default=300); r += 1
+        # LibreOffice avbrytes bare når den står stille (ingen CPU-bruk, ingen
+        # ny PDF) så lenge — ikke fordi et stort dokument tar tid.
+        _rad("Maks ventetid uten aktivitet (s)", "lo_timeout", "int", r, default=300); r += 1
+        _rad("Maks tid per fil i arbeid (min, 0 = ingen)",
+             "lo_max_active_min", "int", r, default=0); r += 1
+        _rad("Store filer til slutt, fra (MB, 0 = av)",
+             "lo_large_file_mb", "int", r, default=20); r += 1
+        _rad("Ikke hent lenket innhold (nett/filserver)",
+             "lo_block_external", "bool", r, default=True); r += 1
 
         # ── Inline-ekstraksjon: DOM→streaming-terskel (minne) ──────────────────
         ctk.CTkLabel(frm, text="Inline DOM→streaming-terskel (MB)",
@@ -693,6 +701,7 @@ class SettingsDialog(ctk.CTkToplevel):
     def _save(self):
         cfg: dict = {}
         int_keys  = {"max_workers", "lo_batch_size", "lo_timeout",
+                     "lo_max_active_min", "lo_large_file_mb",
                      "av_infected_rc", "av_timeout", "min_operation_status",
                      "siard_compress_level", "ollama_port", "ollama_timeout",
                      "siard_stream_inline_threshold_mb"}

@@ -444,8 +444,10 @@ def build_conversion_report(blob: dict, csv_rows: list[dict],
     story.append(tk.subsection("6. Anbefalinger"))
     recs = []
     if failed_files and any(_is_timeout(f["msg"]) for f in failed_files):
-        recs.append("Tidsavbrudd ble oppdaget. Vurder å øke timeout-verdien for "
-                    "konverteringsjobber, spesielt for store eller komplekse filer.")
+        recs.append("Tidsavbrudd ble oppdaget: LibreOffice sto stille uten å bli "
+                    "ferdig med fila (store dokumenter som fortsatt bearbeides, "
+                    "avbrytes ikke). Årsaken per fil står i feiloversikten — ofte "
+                    "en lenke til en server som ikke lenger svarer.")
     if failed:
         recs.append("Gjennomgå filtype-statistikken i seksjon 2 for å avdekke "
                     "systematiske problemer med bestemte filformater.")

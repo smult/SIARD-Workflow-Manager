@@ -66,7 +66,12 @@ def work_area(win) -> tuple[int, int, int, int]:
                             ("rcWork", wintypes.RECT),
                             ("dwFlags", wintypes.DWORD)]
 
-            user32 = ctypes.windll.user32
+            # EGEN instans — aldri ctypes.windll.user32: den er delt med alle
+            # andre i prosessen, og en restype satt der endrer hva
+            # customtkinter får tilbake fra samme funksjon. Med et stort
+            # skjermhåndtak (over 31 bit, f.eks. i en fjernøkt) krasjet da
+            # opprettelsen av neste vindu («int too long to convert»).
+            user32 = ctypes.WinDLL("user32")
             user32.MonitorFromWindow.restype = wintypes.HANDLE
             user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
             user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]

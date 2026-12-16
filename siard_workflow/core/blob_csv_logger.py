@@ -267,7 +267,8 @@ class ConversionErrorLogger:
     @classmethod
     def classify(cls, error_msg: str) -> str:
         m = (error_msg or "").lower()
-        if "tidsavbrudd" in m or "timeout" in m or "timed out" in m:
+        if ("tidsavbrudd" in m or "timeout" in m or "timed out" in m
+                or "ingen aktivitet" in m or "sto stille" in m):
             return "tidsavbrudd"
         if any(h in m for h in cls._DAMAGED_HINTS):
             return "skadet"

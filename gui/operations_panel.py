@@ -630,7 +630,7 @@ OP_DEFS = [
                  "PDF/A-2u (ISO 19005-2, level U)",
                  "PDF/A-3b (ISO 19005-3, level B)",
              ]},
-            {"key": "lo_timeout",         "label": "LibreOffice timeout (s)",       "type": "int",    "default": 300},
+            {"key": "lo_timeout",         "label": "Maks ventetid uten aktivitet (s)", "type": "int", "default": 300},
             {"key": "skip_existing_pdf",  "label": "Hopp over eksist. PDF",         "type": "bool",   "default": True},
             {"key": "convert_msg",        "label": "E-post (MSG) → PDF/A m/ vedlegg", "type": "bool",   "default": True},
             {"key": "gs_postprocess",     "label": "Ghostscript-etterbehandling",   "type": "choice",

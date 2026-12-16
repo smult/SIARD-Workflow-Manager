@@ -553,7 +553,7 @@ def test_lo_runner(tmp: Path) -> None:
     R.set_profile_reuse_ok(True)
     t0 = _t.monotonic()
     ok3, err3 = R.convert(fake, src, tmp / "o9", "pdf", tmp / "delt_profil", 3)
-    _ok(not ok3 and "tidsavbrudd" in err3, "med gjenbruk på: andre kall henger og avbrytes")
+    _ok(not ok3 and "tidsavbrudd" in err3.lower(), "med gjenbruk på: andre kall henger og avbrytes")
     R.reset_session_cache()
     settings.get_config, settings.set_config = _og, _os
 

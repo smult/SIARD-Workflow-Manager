@@ -272,6 +272,15 @@ def _lo_profile_url(profile_dir: Path) -> str:
     return profile_dir.as_uri()  # gir riktig file:///C:/path/... på alle plattformer
 
 
+def _block_external_lookups(profile_dir: Path) -> None:
+    """Hindre LibreOffice i å hente lenket innhold (se lo_runner)."""
+    try:
+        from siard_workflow.core.lo_runner import apply_network_policy
+        apply_network_policy(profile_dir)
+    except Exception:
+        pass
+
+
 def _lo_convert_batch(
     files: list[Path],
     dst_dir: Path,
@@ -289,6 +298,7 @@ def _lo_convert_batch(
         return {}
     dst_dir.mkdir(parents=True, exist_ok=True)
     profile_dir = Path(tempfile.mkdtemp(dir=profile_base, prefix="lo_prof_"))
+    _block_external_lookups(profile_dir)
     ext    = to_format.split(":")[0]
     result: dict[Path, Path] = {}
     try:
@@ -344,6 +354,7 @@ def _lo_convert(
     dst_dir.mkdir(parents=True, exist_ok=True)
     # Unik profil per kall — LO låser profilen og frigir den ikke alltid rent
     profile_dir = Path(tempfile.mkdtemp(dir=profile_base, prefix="lo_prof_"))
+    _block_external_lookups(profile_dir)
     try:
         cmd = [
             lo_exe,
